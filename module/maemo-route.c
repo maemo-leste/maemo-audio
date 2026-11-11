@@ -257,7 +257,7 @@ float read_route_volume(struct output *out)
 	 * route has no stored volume yet, WirePlumber applies it a moment
 	 * later, and the adoption marched the slider to the top rung on the
 	 * strength of a default. Not knowing is not the same as full volume. */
-	if (!dev_usable(impl->out))
+	if (!dev_usable(out))
 		return -1.0f;
 
 	pw_impl_device_for_each_param(out->route.dev, 0, SPA_PARAM_Route, 0,
@@ -450,7 +450,7 @@ void reread_target(struct output *out)
 
 	impl->slider_step = step;
 
-	apply_silence(impl->out);
+	apply_silence(out);
 
 	/* The rung picks the hardware step, and the hardware step's own
 	 * amplitude is what gets written. Going through the ladder rather
@@ -489,13 +489,13 @@ void reread_target(struct output *out)
 	}
 	else {
 		vol_storef(&out->codec.written, hw_amp);
-		write_route_volume(impl->out, hw_amp, true);
+		write_route_volume(out, hw_amp, true);
 	}
 
 	/* The rung we landed on, not the number the applet asked with: the
 	 * slider and the codec should agree on the rung, not converge on it
 	 * by accident. */
-	publish_target(impl->out);
+	publish_target(out);
 
 	if (impl->debug)
 		pw_log_info("target %ld -> amp %.4f -> rung %d -> hw step %d -> codec %.4f",
@@ -792,7 +792,17 @@ int on_route_property(void *data, uint32_t subject,
 	 * control, see ABS_ELEMENT_KEY -- off the node the call just replaced.
 	 * Re-binding is cheap and returns immediately when nothing moved. */
 	bind_announced_control(impl->out);
-	read_sync_flag(impl->out);
+	/* Every output, not just the current one: the sync flag and the margins
+	 * describe the sink behind each output, and a route announcement for
+	 * one card says nothing about the others. Reading only impl->out left a
+	 * re-created output at its default of "not syncable", which sends the
+	 * codec write down the declared-latency path meant for a Bluetooth
+	 * device and aims the raise window at the wrong instant. */
+	{
+		struct output *o;
+		spa_list_for_each(o, &impl->outputs, link)
+			read_sync_flag(o);
+	}
 
 	/* Ask for this route's level to be remembered, once, so the next time
 	 * the port comes up there is something to come back to. */
@@ -834,6 +844,171 @@ int on_route_property(void *data, uint32_t subject,
  * made on behalf of a client and does not go away when a client
  * disconnects -- the point of a sink that is always there.
  */
+/* The hand-off of this output's volume state to the objects that mix it.
+ *
+ * A mixer instance is created by the core for a port of a node, and it is
+ * told its own port id and the peer on the far side of each link and nothing
+ * about the node that owns it, so it cannot name the output it feeds. The
+ * state therefore arrives by address, pushed onto each input port of our
+ * mixer node: the core sets a port param on the node and then repeats it on
+ * the mix port of every link on that port, so one call per input port reaches
+ * the node instance and every mix handle that mixes into it.
+ *
+ * It has to be repeated whenever a new input port appears, because a mixer
+ * port created later gets only the params the core re-applies itself (IO,
+ * Capability, Latency, Tag) and not ours. That is a restatement on the event
+ * that created a new reader, the same discipline the absolute flag follows.
+ */
+
+/* Declared in pipewire's private.h, which the dev package does not install.
+ * The symbol is exported by libpipewire, so a prototype is enough and no
+ * struct layout is assumed -- unlike reaching for port->mix, which would
+ * depend on the layout of an internal header changing under us. */
+int pw_impl_port_set_param(struct pw_impl_port *port, uint32_t id,
+		uint32_t flags, const struct spa_pod *param);
+
+/* A listener on one input port of our mixer node.
+ *
+ * The reason it exists is timing, and the timing is measured rather than
+ * assumed: a link appearing is not enough, because the core creates the mix
+ * handle for a port when the format is applied to it, which for a stream is
+ * later, on this rig nearly two seconds later, and a param pushed at link
+ * creation finds no mix records to fan out to.
+ *
+ * CONFIGURE is the state the port reaches once that has happened, so a
+ * hand-off done from this callback has somewhere to go, and it is a hook call
+ * on the same thread rather than a guess about when to look.
+ */
+static int handoff_port(struct output *out, struct pw_impl_port *port);
+
+struct port_watch {
+	struct output *out;
+	struct pw_impl_port *port;
+	struct spa_hook hook;
+	struct spa_list link;
+};
+
+static void port_watch_destroy(void *data)
+{
+	struct port_watch *w = data;
+
+	spa_hook_remove(&w->hook);
+	spa_list_remove(&w->link);
+	free(w);
+}
+
+static void port_watch_state(void *data, enum pw_impl_port_state old,
+		enum pw_impl_port_state state, const char *error)
+{
+	struct port_watch *w = data;
+
+	(void) old; (void) error;
+
+	if (state >= PW_IMPL_PORT_STATE_CONFIGURE) {
+		maemo_route_handoff_state(w->out);
+		/* The graph recalculates latency as it negotiates, so this is
+		 * the moment the sink's declared distance is worth re-reading,
+		 * and it is a control-loop moment, which is the only kind of
+		 * moment a client node may be asked in. */
+		latency_refresh(w->out);
+	}
+}
+
+static const struct pw_impl_port_events port_watch_events = {
+	PW_VERSION_IMPL_PORT_EVENTS,
+	.destroy = port_watch_destroy,
+	.state_changed = port_watch_state,
+};
+
+static void port_watch_attach(struct output *out, struct pw_impl_port *port)
+{
+	struct port_watch *w;
+
+	spa_list_for_each(w, &out->port_watches, link)
+		if (w->port == port)
+			return;
+
+	w = calloc(1, sizeof(*w));
+	if (w == NULL)
+		return;
+
+	w->out = out;
+	w->port = port;
+	spa_list_append(&out->port_watches, &w->link);
+	pw_impl_port_add_listener(port, &w->hook, &port_watch_events, w);
+}
+
+void maemo_route_port_watches_clear(struct output *out)
+{
+	struct port_watch *w, *t;
+
+	spa_list_for_each_safe(w, t, &out->port_watches, link) {
+		spa_hook_remove(&w->hook);
+		spa_list_remove(&w->link);
+		free(w);
+	}
+}
+
+struct state_handoff {
+	struct output *out;
+	uint32_t done;
+};
+
+/* Hand the state to one input port.
+ *
+ * The core sets the param on the node's port and then repeats it on the mix
+ * port of every link on that port, so one call covers the mixer node and
+ * every mix handle feeding it, and a mix handle created later is covered by
+ * the restatement from the port's own CONFIGURE rather than by a wider walk.
+ */
+static int handoff_port(struct output *out, struct pw_impl_port *port)
+{
+	uint8_t buf[256];
+	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+	struct spa_pod_frame f;
+	const struct spa_pod *pod;
+
+	spa_pod_builder_push_object(&b, &f, SPA_TYPE_OBJECT_Props, MAEMO_PARAM_STATE);
+	spa_pod_builder_prop(&b, MAEMO_PROP_STATE, 0);
+	spa_pod_builder_pointer(&b, MAEMO_PTR_STATE, &out->vstate);
+	pod = spa_pod_builder_pop(&b, &f);
+	if (pod == NULL)
+		return 0;
+
+	if (pw_impl_port_set_param(port, MAEMO_PARAM_STATE, 0, pod) < 0) {
+		pw_log_warn("volume state hand-off on port %u of '%s' failed",
+				pw_impl_port_get_id(port), out->mixer_name);
+		return 0;
+	}
+
+	/* Watch the port from now on: a link that lands later brings a mix
+	 * port that was never given the state, and this port's next CONFIGURE
+	 * is the moment it exists. */
+	port_watch_attach(out, port);
+	return 1;
+}
+
+static int handoff_one_port(void *d, struct pw_impl_port *port)
+{
+	struct state_handoff *h = d;
+
+	h->done += (unsigned) handoff_port(h->out, port);
+	return 0;
+}
+
+void maemo_route_handoff_state(struct output *out)
+{
+	struct state_handoff h = { .out = out, .done = 0 };
+
+	if (out == NULL || out->sink.mixer == NULL)
+		return;
+
+	pw_impl_node_for_each_port(out->sink.mixer, PW_DIRECTION_INPUT,
+			handoff_one_port, &h);
+	pw_log_info("volume state %p handed to %u input port(s) of '%s'",
+			(void *) &out->vstate, h.done, out->mixer_name);
+}
+
 int create_virtual_sink(struct output *out, const char *name)
 {
 	struct impl *impl = out->impl;
@@ -856,9 +1031,6 @@ int create_virtual_sink(struct output *out, const char *name)
 
 	props = pw_properties_new(
 		SPA_KEY_FACTORY_NAME, "audio.maemo.mixer",
-		/* Which volume state this mixer reads: one per output, found by
-		 * the name this node carries. See mixer/maemo-vol-state.h. */
-		"maemo.vstate", name,
 		PW_KEY_MEDIA_CLASS, "Audio/Sink",
 		PW_KEY_MEDIA_TYPE, "Audio",
 		PW_KEY_NODE_NAME, name,

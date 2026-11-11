@@ -51,6 +51,10 @@
  */
 #define MAEMO_VOL_GEN_MASK	0x7FFFFFFFu
 
+struct maemo_port_data;
+typedef void (*maemo_vol_port_cb)(void *user_data, uint32_t peer_id,
+		struct maemo_port_data *data);
+
 struct maemo_vol_state {
 	/* The way back to the module that owns this state. The codec thread,
 	 * the control it writes and the deadline it meets belong to one
@@ -60,6 +64,15 @@ struct maemo_vol_state {
 	struct spa_loop *arm_loop;
 	int (*arm_fn)(void *user_data, uint64_t deadline_ns, bool raise);
 	void *arm_data;
+
+	/* Who to tell when a mix port learns its peer, or stops having one.
+	 * Per state and not process-wide: the instance that was handed this
+	 * state is the one whose output owns the port, an instance handed no
+	 * state tells nobody, and an instance whose output was retired is gone
+	 * with it rather than left calling a freed module object through a
+	 * global that outlived it. */
+	maemo_vol_port_cb published;
+	void *published_data;
 
 	/* Explicit alignment: armhf does not guarantee 8-byte alignment for a
 	 * member buried in a struct, and a misaligned 64-bit atomic is a
@@ -154,8 +167,7 @@ MAEMO_EXPORT bool maemo_vol_state_abs_peer_has(const struct maemo_vol_state *s,
 		uint32_t peer_id);
 
 MAEMO_EXPORT void maemo_vol_state_set_hold(struct maemo_vol_state *s, bool hold);
-MAEMO_EXPORT bool maemo_vol_state_hold(const struct maemo_vol_state *s);
-
+MAEMO_EXPORT 
 /* Mixer side: the raw word, decoded with the helpers below. */
 uint64_t maemo_vol_state_load(const struct maemo_vol_state *s);
 
@@ -218,9 +230,6 @@ bool maemo_port_data_test(const struct maemo_port_data *d, uint32_t flag);
  * again with data == NULL when that port goes away. The module refs what it
  * wants to keep and marshals to its own loop; the callback must not block.
  */
-typedef void (*maemo_vol_port_cb)(void *user_data, uint32_t peer_id,
-		struct maemo_port_data *data);
-
 MAEMO_EXPORT void maemo_vol_state_attach(struct maemo_vol_state *state,
 		maemo_vol_port_cb published, void *user_data);
 
@@ -247,8 +256,6 @@ struct maemo_vol_request {
 
 typedef int (*maemo_vol_codec_fn)(void *user_data, uint64_t deadline_ns, bool raise);
 
-MAEMO_EXPORT void maemo_vol_arm(struct spa_loop *control_loop,
-		maemo_vol_codec_fn fn, void *user_data);
 
 /** Arm one state, which is to say one output: the request from a mixer
  * instance is delivered on the loop that output owns, to the callback
@@ -283,17 +290,28 @@ void maemo_vol_state_timing(const struct maemo_vol_state *st,
 
 
 /* Mixer side: what the factory hands to each node it creates. */
-struct maemo_vol_state *maemo_vol_state_current(void);
 
-/* One state per mixer node, found by the name the module gave that node.
- * An unknown key, and no key at all, answer the attached state, which is
- * what the core's own per-port mix handles get and what every mixer got
- * before there was more than one output. */
-MAEMO_EXPORT void maemo_vol_state_register(const char *key,
-		struct maemo_vol_state *s);
-MAEMO_EXPORT void maemo_vol_state_unregister(struct maemo_vol_state *s);
-MAEMO_EXPORT struct maemo_vol_state *maemo_vol_state_lookup(const char *key);
-maemo_vol_port_cb maemo_vol_port_cb_current(void);
-void *maemo_vol_port_cb_data(void);
+
+/* The hand-off: the module telling an instance which output it feeds.
+ *
+ * A param, on a port of the node that owns the mixer, carrying the state by
+ * address. The core sets it on the node and then repeats it on the mix port
+ * of every link on that port (impl-port.c, after the node call), so one call
+ * reaches the node instance and every mix handle that mixes into it, and the
+ * routing is done by the one object that already knows the topology.
+ *
+ * The ids are ours: 1.6.9 defines no vendor param ids, so these sit above the
+ * SPA range and cannot collide with one. The pointer carries a tag and the
+ * receiving side checks it, so a pod that is not ours is refused rather than
+ * dereferenced. It is meaningful only inside this process, which is why it is
+ * pushed to a port and never published as node info: a pointer that crossed a
+ * socket would be garbage on the far side.
+ *
+ * Lifetime belongs to the module, which destroys the state only when the
+ * output goes, and the output outlives its mixer node and every link on it.
+ */
+#define MAEMO_PARAM_STATE	0x1000	/* param id, above the SPA range */
+#define MAEMO_PROP_STATE	0x1000	/* prop key inside that object */
+#define MAEMO_PTR_STATE		0x1000	/* pointer tag */
 
 #endif /* MAEMO_VOL_STATE_H */

@@ -6,6 +6,7 @@
  * handle the core made for one link -- and builds the node around that.
  */
 
+#include <stdio.h>
 #include <spa/node/keys.h>
 #include <spa/utils/dict.h>
 #include "mixer-impl.h"
@@ -96,23 +97,25 @@ impl_init(const struct spa_handle_factory *factory,
 	}
 	mix_volume_init(&this->vol_ops, this->cpu_flags);
 
-	/* The module's published word, if it has attached. Absent is
-	 * a valid state, not a failure, it means no absolute volume policy is
-	 * in play and every input stays at unity.
+	/* Which output this instance feeds is deliberately not decided here.
 	 *
-	 * This is the whole of the mixer's connection to the volume policy, so
-	 * it is not instrumentation and nothing here may be dropped with the
-	 * measurement harness, without it the mixer scales nothing by the
-	 * user's number and the slider appears dead. */
-	{
-		const char *vkey = info ? spa_dict_lookup(info, "maemo.vstate") : NULL;
-		this->vstate = maemo_vol_state_lookup(vkey);
-	}
-	if (this->vstate != NULL)
-		this->vstate_last = maemo_vol_state_load(this->vstate);
-	else
-		spa_log_info(this->log, "no volume state attached: "
-				"absolute volume inactive");
+	 * The core creates a mix handle for a port of any node in the process
+	 * -- every ALSA and Bluetooth sink in the system asks this factory for
+	 * one, because the spa-libs redirect makes us the answer -- and it
+	 * tells the instance three operational keys and nothing that names the
+	 * owner. A lookup by name could therefore only be a guess for the ones
+	 * that are not ours, and it was a guess, the last state attached, which
+	 * put one output's level on another output's streams the moment a
+	 * second card was heard on.
+	 *
+	 * The state arrives instead as a pointer handed to a port of the node
+	 * that owns this mixer, by the module that owns the state; see
+	 * MAEMO_PARAM_STATE in maemo-vol-state.h and mixer_port_set_state().
+	 * Until then this is a plain mixer at unity, which is the correct
+	 * answer for a foreign node and the honest one for ours in the moment
+	 * between a port appearing and the module hearing of it. */
+	this->vstate = NULL;
+	this->vstate_last = 0;
 
 	/* The software step, taken from the graph position rather than a timer.
 	 * Armed from the environment because it exists to answer one question,

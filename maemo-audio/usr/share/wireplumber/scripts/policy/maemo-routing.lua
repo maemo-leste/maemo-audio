@@ -82,11 +82,13 @@ local source = nil
 local route_md = nil
 local default_md = nil
 
--- The relay link from our mixer to the current real sink, and the name
--- of the sink it points at. Kept so a device change can take the old
--- link down instead of leaving it behind and feeding two sinks.
-local relay_link = nil
-local relay_target = nil
+-- One relay per mixer, keyed by the mixer's node name, each holding the
+-- link and the name of the sink that link was built into. One relay per
+-- card rather than one shared relay because a card that is not the
+-- default still has streams of its own -- a click on the built-in speaker
+-- while music plays over the headset -- and a mixer with nothing
+-- downstream of it plays them into nowhere.
+local relays = {}
 
 ----------------------------------------------------------------------------
 -- helpers
@@ -234,6 +236,25 @@ local function real_sink_node ()
   return newest
 end
 
+-- The real sink belonging to one card, matched on device.id. The default
+-- is no help here: with the mixers in the path the default names a
+-- mixer, and every card needs its own relay whether or not it is the one
+-- the default points at.
+local function real_sink_for_device (dev_id)
+  local nom = object_manager ("node")
+  if nom == nil or dev_id == nil then return nil end
+
+  local newest = nil
+  for node in nom:iterate () do
+    if (node.properties ["media.class"] or "") == "Audio/Sink"
+        and not is_mixer (node.properties ["node.name"])
+        and tostring (node.properties ["device.id"]) == tostring (dev_id) then
+      newest = node
+    end
+  end
+  return newest
+end
+
 -- The sink whose route the module must write. Deliberately not the
 -- default sink any more: with the mixer in the path the default is
 -- ours, and the codec lives on the real sink behind it.
@@ -261,6 +282,47 @@ end
 -- relay honest: streams always enter the mixer, and this script decides
 -- where the mixer's output goes, so a device change moves one link
 -- rather than re-targeting every stream.
+-- A stream that names the device it wants says so as a name, a card says
+-- A stream that names the device it wants says so as a name, a card says
+-- which card it is by id, and the mixer carries the id. Resolve one to
+-- the other rather than hoping both sides picked the same spelling.
+local function device_id_of (dev)
+  if dev == nil then return nil end
+  if tonumber (dev) ~= nil then return tonumber (dev) end
+
+  local dom = object_manager ("device")
+  if dom == nil then return nil end
+  for device in dom:iterate () do
+    if device.properties ["device.name"] == dev then
+      return device ["bound-id"]
+    end
+  end
+  return nil
+end
+
+-- The mixer belonging to one card, by node id. Streams are aimed at a
+-- mixer by number, so the number has to be looked up and not assumed.
+local function mixer_id_for_device (dev_id)
+  local nom = object_manager ("node")
+  if nom == nil then return nil end
+
+  local first = nil
+  for node in nom:iterate () do
+    if (node.properties ["media.class"] or "") == "Audio/Sink"
+        and is_mixer (node.properties ["node.name"]) then
+      if first == nil then first = node ["bound-id"] end
+      if dev_id ~= nil
+          and tostring (node.properties ["device.id"]) == tostring (dev_id) then
+        return node ["bound-id"]
+      end
+    end
+  end
+  -- Nothing matched the card. With one mixer in play that is the answer
+  -- anyway; with several, no answer is better than a wrong one, because a
+  -- stream aimed at the wrong mixer is ducked on the wrong codec.
+  return dev_id == nil and first or nil
+end
+
 local function redirect_stream (md, node_id, want)
   local cur = nil
   pcall (function () cur = md:find (node_id, "target.node") end)
@@ -278,14 +340,39 @@ local function redirect_all_streams (want)
   end
   local n = 0
   for node in nom:iterate () do
+    -- An absolute stream is never moved. It is a click or a notification
+    -- already on its way to a device whose codec was raised for it, and
+    -- pulling it over mid-play leaves that raise behind on the device it
+    -- left: a click played at the ducked level, and a codec waiting for a
+    -- release that now never comes. It must still be aimed at a mixer,
+    -- once, or it plays on the hardware sink and no absolute level is ever
+    -- applied to it -- so it is aimed when nothing has been written for it
+    -- and left alone after that.
+    local absolute = node.properties ["x-maemo.volume.absolute"] == "1"
     if (node.properties ["media.class"] or "") == "Stream/Output/Audio" then
+      -- A stream that named a device keeps it: the client asked for that
+      -- card, so the answer to "which mixer" is that card's mixer and not
+      -- the one the default happens to sit on.
+      local want_for = want
+      local dev = device_id_of (node.properties ["target.device"])
+      if dev ~= nil then
+        want_for = mixer_id_for_device (dev) or want
+      end
+      -- An absolute stream that is actually playing is the one exception,
+      -- and only because of what moving it mid-play costs: its codec was
+      -- raised on the device it is on, and pulling it over leaves that raise
+      -- behind and strands the release. An absolute stream at rest follows
+      -- the default like any other, because there is nothing to strand.
+      --
       -- The subject of a metadata entry is the pipewire node id, because
       -- that is what find-defined-target looks the entry up by
       -- (si_props["node.id"]).  node.id in this API is WirePlumber's own
       -- object id, a different number space -- writing the redirect
       -- under it produces an entry nobody asks for, and the stream
       -- silently keeps its old target.
-      if redirect_stream (default_md, node["bound-id"], want) then
+      if absolute and node.state == "running" then
+        -- left where it is, on purpose
+      elseif redirect_stream (default_md, node["bound-id"], want_for) then
         n = n + 1
       end
     end
@@ -312,6 +399,15 @@ local function mixer_node_id ()
   return nil
 end
 
+-- The mixer downstream of the sink the user is currently heard on. This
+-- is what new streams are aimed at, and the only mixer a stream is ever
+-- moved to.
+local function default_mixer_node_id ()
+  local real = real_sink_node ()
+  if real == nil then return nil end
+  return mixer_id_for_device (real.properties ["device.id"])
+end
+
 -- Forward declaration: the session-item register callback below runs
 -- before refresh() is textually defined, and a plain local would have
 -- captured nil at that point.
@@ -331,26 +427,6 @@ local function hook_session_items ()
     refresh ()
   end)
   si_om_hooked = true
-end
-
--- The mixer for a given card, matched on device.id rather than on the name.
--- Falls back to any mixer, so a setup with one card still finds its one and a
--- mixer that has not appeared yet does not stall the relay.
-local function si_by_device (dev_id)
-  local som = object_manager ("session-item")
-  if som == nil then return nil end
-  local fallback = nil
-  for si in som:iterate { type = "SiLinkable" } do
-    local n = si:get_associated_proxy ("node")
-    if n ~= nil and is_mixer (n.properties ["node.name"]) then
-      if fallback == nil then fallback = si end
-      if dev_id ~= nil
-          and tostring (n.properties ["device.id"]) == tostring (dev_id) then
-        return si
-      end
-    end
-  end
-  return fallback
 end
 
 local function si_by_node_name (name)
@@ -395,13 +471,24 @@ end
 -- deactivates the WpLink and destroys the PW link.  remove() then
 -- drops the item from the core's object list so it cannot be found
 -- again.  Both are needed: remove() alone leaves the PW link alive.
-local function drop_relay ()
-  if relay_link == nil then return end
-  local link = relay_link
-  relay_link = nil
-  relay_target = nil
-  pcall (function () link:reset () end)
-  pcall (function () link:remove () end)
+-- Take one relay down properly.
+--
+-- SessionItem exposes get_associated_proxy, reset, configure, register,
+-- remove and get_property -- there is no destroy, and wrapping the call
+-- in pcall hides that rather than handling it.
+--
+-- reset() is the one that actually tears the PipeWire objects down:
+-- si_standard_link_reset() deactivates ACTIVE and EXPORTED first, and
+-- disable_active() is what calls clear_node_links(), which
+-- deactivates the WpLink and destroys the PW link.  remove() then
+-- drops the item from the core's object list so it cannot be found
+-- again.  Both are needed: remove() alone leaves the PW link alive.
+local function drop_relay (name)
+  local r = relays[name]
+  if r == nil then return end
+  relays[name] = nil
+  pcall (function () r.link:reset () end)
+  pcall (function () r.link:remove () end)
 end
 
 -- Streams that linked before the relay existed are wired straight into the
@@ -445,28 +532,12 @@ local function move_misplaced_links (mixer_si, sink_si)
   return moved
 end
 
-local function ensure_relay ()
-  local real = real_sink_node ()
-  local mixer_si = si_by_device (real and real.properties ["device.id"])
-
-
-  if mixer_si == nil or real == nil then
-    drop_relay ()
-    return
-  end
-
-  local target_name = real.properties ["node.name"]
-  if relay_target == target_name and relay_link ~= nil then
-    return
-  end
-
-  -- The device changed underneath us. Take the old link down first so
-  -- the mixer is not feeding two sinks during the swap.
-  drop_relay ()
-
-  local real_si = si_by_node_name (target_name)
-  if real_si == nil then return end
-
+-- Build the relay from one mixer into one real sink.
+--
+-- The link is torn down and rebuilt rather than moved, because WP
+-- 0.5.12 has no Policy object to declare the relationship
+-- declaratively, and a hand-built si-standard-link is the closest.
+local function build_relay (mixer_si, mixer_name, real_si, target_name)
   local link = SessionItem ("si-standard-link")
   if link == nil then return end
 
@@ -477,7 +548,7 @@ local function ensure_relay ()
     ["in.item.port.context"] = "input",
     ["passthrough"] = false,
     ["exclusive"] = false,
-    ["target.media.class"] = real.properties ["media.class"],
+    ["target.media.class"] = real_si.properties ["media.class"],
     ["main.item.id"] = mixer_si.id,
     ["target.item.id"] = real_si.id,
   }
@@ -493,24 +564,67 @@ local function ensure_relay ()
       -- Streams that asked for a target while this relay was still being
       -- built are linked into a path that went nowhere, and nothing would
       -- have moved them otherwise: this callback is the moment the path
-      -- becomes real, so it is also the moment to re-aim them.
-      redirect_all_streams (mixer_node_id ())
+      -- becomes real, so it is also the moment to re-aim them. Only the
+      -- ones that are free to move; an absolute stream stays where it
+      -- started.
+      redirect_all_streams (default_mixer_node_id ())
       move_misplaced_links (mixer_si, real_si)
     end
     if err ~= nil then
       log:warning (string.format ("routing: relay into %s failed: %s",
           tostring (target_name), tostring (err)))
-      if relay_link == l then
-        relay_link = nil
-        relay_target = nil
+      if relays[mixer_name] ~= nil and relays[mixer_name].link == l then
+        relays[mixer_name] = nil
       end
     end
   end)
 
-  relay_link = link
-  relay_target = target_name
+  relays[mixer_name] = { link = link, target = target_name }
   log:info (string.format ("routing: relay %s -> %s",
-      MIXER_NAME, tostring (target_name)))
+      tostring (mixer_name), tostring (target_name)))
+end
+
+-- Every mixer gets a link into the sink of the card it belongs to and
+-- keeps it whether or not that card is the one being heard on. A mixer
+-- with nothing downstream of it is a sink that plays into nowhere, which
+-- is what left a click on the built-in speaker silent while the headset
+-- was the default: the module ducked and raised a codec for a path that
+-- ended in the air.
+local function ensure_relays ()
+  local som = object_manager ("session-item")
+  if som == nil then return end
+
+  local seen = {}
+  for si in som:iterate { type = "SiLinkable" } do
+    local n = si:get_associated_proxy ("node")
+    local name = n ~= nil and n.properties ["node.name"] or nil
+    if is_mixer (name) then
+      seen[name] = true
+      local real = real_sink_for_device (n.properties ["device.id"])
+      local target = real ~= nil and real.properties ["node.name"] or nil
+      local r = relays[name]
+
+      if target == nil then
+        -- The card has no sink to be played on right now, so nothing
+        -- should be flowing into its mixer either.
+        drop_relay (name)
+      elseif r == nil or r.target ~= target then
+        -- The sink moved underneath this mixer, or this mixer is new.
+        -- Take the old link down first so the mixer is not feeding two
+        -- sinks during the swap.
+        if r ~= nil then drop_relay (name) end
+        local real_si = si_by_node_name (target)
+        if real_si ~= nil then
+          build_relay (si, name, real_si, target)
+        end
+      end
+    end
+  end
+
+  -- A mixer that went away takes its relay with it.
+  for name in pairs (relays) do
+    if not seen[name] then drop_relay (name) end
+  end
 end
 
 ----------------------------------------------------------------------------
@@ -647,7 +761,7 @@ refresh = function ()
   end
   ensure_default_metadata ()
   update_sink_map ()
-  ensure_relay ()
+  ensure_relays ()
   -- Aim every playback stream at the mixer.  Without this a stream that
   -- was already linked to a real sink stays there: the default only
   -- decides where a *new* stream goes, so the music player that started
@@ -655,7 +769,7 @@ refresh = function ()
   -- never reaches the mixer at all -- and, worse, never follows a device
   -- change, because the thing that moves on a device change is the
   -- relay, and it is downstream of a stream that is not in it.
-  redirect_all_streams (mixer_node_id ())
+  redirect_all_streams (default_mixer_node_id ())
   announce ()
 end
 

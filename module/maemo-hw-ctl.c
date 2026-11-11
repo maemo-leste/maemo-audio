@@ -168,19 +168,19 @@ void rt_ctl_close(struct output *out)
 int rt_ctl_quiesce_cb(struct spa_loop *loop, bool async, uint32_t seq,
 		const void *data, size_t size, void *user_data)
 {
-	struct impl *impl = user_data;
+	struct output *out = user_data;
 
 	(void) loop; (void) async; (void) seq; (void) data; (void) size;
-	impl->out->codec.ctl.ok = false;
+	out->codec.ctl.ok = false;
 	return 0;
 }
 int rt_ctl_publish_cb(struct spa_loop *loop, bool async, uint32_t seq,
 		const void *data, size_t size, void *user_data)
 {
-	struct impl *impl = user_data;
+	struct output *out = user_data;
 
 	(void) loop; (void) async; (void) seq; (void) data; (void) size;
-	impl->out->codec.ctl.ok = true;
+	out->codec.ctl.ok = true;
 	return 0;
 }
 /* Returns what the open did, because the caller may need to decide about
@@ -189,20 +189,19 @@ int rt_ctl_publish_cb(struct spa_loop *loop, bool async, uint32_t seq,
  * it reads false for a moment after even a successful open. */
 int rt_ctl_rebind(struct output *out, const char *card, const char *elem)
 {
-	struct impl *impl = out->impl;
 	bool want = card != NULL && elem != NULL && card[0] != '\0' && elem[0] != '\0';
 	int res = -ENOENT;
 
 	if (out->codec.loop != NULL)
 		spa_loop_invoke(out->codec.loop, rt_ctl_quiesce_cb, 0, NULL, 0,
-				false, impl);
+				false, out);
 	else
 		out->codec.ctl.ok = false;
 
-	rt_ctl_close(impl->out);
+	rt_ctl_close(out);
 
 	if (want) {
-		res = rt_ctl_open(impl->out, card, elem);
+		res = rt_ctl_open(out, card, elem);
 		if (res < 0)
 			pw_log_warn("codec rebind: '%s' on '%s' refused", elem, card);
 	} else {
@@ -215,7 +214,7 @@ int rt_ctl_rebind(struct output *out, const char *card, const char *elem)
 		 * thread that reads it is the one that flips it. */
 		out->codec.ctl.ok = false;
 		spa_loop_invoke(out->codec.loop, rt_ctl_publish_cb, 0, NULL, 0,
-				false, impl);
+				false, out);
 	}
 	return res;
 }
@@ -294,7 +293,7 @@ void bind_announced_control(struct output *out)
 	char card[64];
 	int res;
 
-	if (!dev_usable(impl->out))
+	if (!dev_usable(out))
 		return;
 
 	pw_impl_device_for_each_param(out->route.dev, 0, SPA_PARAM_Route, 0,
@@ -312,7 +311,7 @@ void bind_announced_control(struct output *out)
 		if (out->codec.ctl.elem != NULL) {
 			pw_log_info("announced output has no hardware volume "
 					"control; codec path off");
-			(void) rt_ctl_rebind(impl->out, NULL, NULL);
+			(void) rt_ctl_rebind(out, NULL, NULL);
 		}
 		return;
 	}
@@ -326,7 +325,7 @@ void bind_announced_control(struct output *out)
 	}
 	snprintf(card, sizeof(card), "hw:%s", cnum);
 
-	read_abs_pair(impl->out);
+	read_abs_pair(out);
 
 	/* The override is a substitution, not a second control: absolute
 	 * playback moves this name and nothing else about the port changes.
@@ -355,18 +354,18 @@ void bind_announced_control(struct output *out)
 
 	if (out->codec.ctl.elem != NULL && spa_streq(card, out->codec.card) &&
 	    spa_streq(want, out->codec.elem)) {
-		bind_abs_ceiling(impl->out, sub);
+		bind_abs_ceiling(out, sub);
 		return;
 	}
 
 	pw_log_info("codec control: '%s' on '%s' (was '%s' on '%s')",
 			want, card, out->codec.elem, out->codec.card);
-	res = rt_ctl_rebind(impl->out, card, want);
+	res = rt_ctl_rebind(out, card, want);
 
 	if (sub && res < 0) {
 		pw_log_warn("codec control: '%s' could not be opened; falling back to "
 				"the announced '%s'", want, r.elem);
-		rt_ctl_rebind(impl->out, card, r.elem);
+		rt_ctl_rebind(out, card, r.elem);
 		sub = false;
 	} else if (sub && (out->boost.step < out->codec.ctl.lo ||
 			out->boost.step > out->codec.ctl.hi)) {
@@ -374,11 +373,11 @@ void bind_announced_control(struct output *out)
 				"falling back to the announced '%s'",
 				out->boost.step, want, out->codec.ctl.lo, out->codec.ctl.hi,
 				r.elem);
-		rt_ctl_rebind(impl->out, card, r.elem);
+		rt_ctl_rebind(out, card, r.elem);
 		sub = false;
 	}
 
-	bind_abs_ceiling(impl->out, sub);
+	bind_abs_ceiling(out, sub);
 }
 /* The ceiling an absolute stream is put at, as the amplitude the duck
  * divides by.
@@ -389,7 +388,6 @@ void bind_announced_control(struct output *out)
  * carry the step itself and never meet a float. */
 void bind_abs_ceiling(struct output *out, bool sub)
 {
-	struct impl *impl = out->impl;
 	bool changed = sub != out->boost.sub;
 	float raise_amp = -1.0f;
 
@@ -398,7 +396,7 @@ void bind_abs_ceiling(struct output *out, bool sub)
 	out->boost.restore_step = -1;
 
 	if (sub) {
-		raise_amp = rt_step_to_amp(impl->out, out->boost.step);
+		raise_amp = rt_step_to_amp(out, out->boost.step);
 
 		if (raise_amp > 0.0f)
 			vol_storef(&out->boost.max, raise_amp);
@@ -414,8 +412,8 @@ void bind_abs_ceiling(struct output *out, bool sub)
 		 * profile, which is what re-enters this function. */
 		if (raise_amp > 0.0f) {
 			long held;
-			if (rt_ctl_read(impl->out, &held)) {
-				float held_amp = rt_step_to_amp(impl->out, held);
+			if (rt_ctl_read(out, &held)) {
+				float held_amp = rt_step_to_amp(out, held);
 
 				out->boost.restore_step = held;
 				if (held_amp > 0.0f) {
@@ -438,7 +436,7 @@ void bind_abs_ceiling(struct output *out, bool sub)
 	}
 
 	if (changed)
-		apply_tuning(impl->out, tuning_for(impl->out));
+		apply_tuning(out, tuning_for(out));
 }
 /* A rung amplitude to a control step, on the control loop.
  *
@@ -565,21 +563,25 @@ bool rt_ctl_read(struct output *out, long *step)
  * a control write costs belongs to a thread no audio depends on. */
 void *rt_thread_fn(void *data)
 {
-	struct impl *impl = data;
+	struct output *out = data;
 
-	pw_loop_enter(impl->out->codec.pwloop);
-	while (impl->out->codec.running)
-		pw_loop_iterate(impl->out->codec.pwloop, -1);
-	pw_loop_leave(impl->out->codec.pwloop);
+	/* The output, not the module. Each output has its own loop and its own
+	 * thread, and a thread that resolved `the current output` at start up
+	 * was two threads entering one loop, which the loop notices and says so
+	 * with a pthread_equal assertion. */
+	pw_loop_enter(out->codec.pwloop);
+	while (out->codec.running)
+		pw_loop_iterate(out->codec.pwloop, -1);
+	pw_loop_leave(out->codec.pwloop);
 	return NULL;
 }
 /* Bring up the realtime codec loop and its thread.
  *
- * Started unconditionally at module init and not tied to a route: the
- * control name now arrives with the route announcement, which is after
- * init, and a thread that has to be conjured up in the middle of a route
- * change is a thread that is missing until the first announcement. When
- * the output has no hardware volume the thread simply has nothing to do.
+ * One per output, brought up with that output's mixer: the control name
+ * arrives with the route announcement, which is after init, and a thread
+ * that has to be conjured up in the middle of a route change is a thread
+ * that is missing until the first announcement. When the output has no
+ * hardware volume the thread simply has nothing to do.
  * Idempotent, so a second call is free.
  */
 void codec_thread_start(struct output *out)
@@ -611,7 +613,7 @@ void codec_thread_start(struct output *out)
 		if (out->codec.tu == NULL)
 			out->codec.tu = pw_thread_utils_get();
 		out->codec.thr = spa_thread_utils_create(out->codec.tu, &props,
-					rt_thread_fn, impl);
+					rt_thread_fn, out);
 		if (out->codec.thr != NULL) {
 			/* From here the request path is realtime end to
 			 * end: the mixer's cycle arms the codec loop
@@ -689,7 +691,6 @@ void rt_arm_at(struct output *out, uint64_t when)
  * the realtime thread. */
 int rt_timer_ensure(struct output *out)
 {
-	struct impl *impl = out->impl;
 	int fd;
 
 	if (out->codec.timer_added)
@@ -703,7 +704,10 @@ int rt_timer_ensure(struct output *out)
 	out->codec.timer.fd = fd;
 	out->codec.timer.mask = SPA_IO_IN;
 	out->codec.timer.func = rt_timer_cb;
-	out->codec.timer.data = impl;
+	/* The output, not the module: with two cards there are two codec
+	 * threads and two queues, and a callback that resolves "the current
+	 * one" writes whichever card became current in between. */
+	out->codec.timer.data = out;
 	if (spa_loop_add_source(out->codec.loop, &out->codec.timer) < 0)
 		pw_log_warn("rt control: could not add the timer to the codec loop");
 	out->codec.timer_added = true;
@@ -714,16 +718,17 @@ int rt_timer_ensure(struct output *out)
  * Nothing here reads the queue. */
 void rt_timer_cb(struct spa_source *source)
 {
-	struct impl *impl = source->data;
+	struct output *out = source->data;
+	struct impl *impl = out->impl;
 	struct timespec ts;
 	struct rt_done done;
 	uint64_t now, expirations = 0;
 
-	if (read(impl->out->codec.timer.fd, &expirations, sizeof(expirations)) < 0) {
+	if (read(out->codec.timer.fd, &expirations, sizeof(expirations)) < 0) {
 		pw_log_warn("rt timer fired but read failed: %s", strerror(errno));
 		return;
 	}
-	if (!impl->out->codec.pending)
+	if (!out->codec.pending)
 		return;
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -733,16 +738,16 @@ void rt_timer_cb(struct spa_source *source)
 	 * that the clock has not arrived yet, so the answer is to ask
 	 * again for whatever the deadline still wants, and nothing is
 	 * written and nothing is retired until it has. */
-	if (now < impl->out->codec.deadline) {
+	if (now < out->codec.deadline) {
 		pw_log_debug("rt step: early wake %.3f ms before the deadline",
-			(double) (impl->out->codec.deadline - now) / 1e6);
-		rt_arm_at(impl->out, rt_next_wake(impl->out->codec.deadline, now));
+			(double) (out->codec.deadline - now) / 1e6);
+		rt_arm_at(out, rt_next_wake(out->codec.deadline, now));
 		return;
 	}
 
-	impl->out->codec.pending = false;
+	out->codec.pending = false;
 	{
-		rt_ctl_write(impl->out, impl->out->codec.step);
+		rt_ctl_write(out, out->codec.step);
 	}
 
 	/* The guard band, checked where it can actually be violated.
@@ -755,46 +760,46 @@ void rt_timer_cb(struct spa_source *source)
 	 * lands later than its margin, or a raise that lands earlier than
 	 * its margin, has exposed the music for the difference. */
 	{
-		int64_t margin = impl->out->codec.raise ? impl->raise_margin_ns
-					       : impl->lower_margin_ns;
-		int64_t exposed = impl->out->codec.raise
-			? ((int64_t) impl->out->codec.deadline - (int64_t) now) - margin
-			: ((int64_t) now - (int64_t) impl->out->codec.deadline) - margin;
+		int64_t margin = out->codec.raise ? out->sink.raise_margin_ns
+					       : out->sink.lower_margin_ns;
+		int64_t exposed = out->codec.raise
+			? ((int64_t) out->codec.deadline - (int64_t) now) - margin
+			: ((int64_t) now - (int64_t) out->codec.deadline) - margin;
 		if (exposed > 0)
 			pw_log_warn("EXPOSED: music at codec max for %.3f ms (%s; "
 					"late %.3f ms, guard %+.3f ms)",
 					(double) exposed / 1e6,
-					impl->out->codec.raise ? "raise landed early"
+					out->codec.raise ? "raise landed early"
 						       : "release landed late",
-					(double) (now > impl->out->codec.deadline ?
-						  now - impl->out->codec.deadline : 0) / 1e6,
+					(double) (now > out->codec.deadline ?
+						  now - out->codec.deadline : 0) / 1e6,
 					(double) margin / 1e6);
 	}
 
 	done.now_ns = now;
-	done.step = impl->out->codec.step;
-	done.amp = impl->out->codec.value;
+	done.step = out->codec.step;
+	done.amp = out->codec.value;
 	spa_loop_invoke(pw_context_get_main_loop(impl->ctx)->loop,
-			rt_done_cb, 0, &done, sizeof(done), false, impl);
+			rt_done_cb, 0, &done, sizeof(done), false, out);
 
 	/* Retire here. The queue belongs to this thread now, so recording
 	 * what was written does not wait for a control loop that may be
 	 * busy with graph work; the accounting invoke above is only for
 	 * the log. */
-	while (impl->out->codec.hwq_len > 0 && impl->out->codec.hwq[0].deadline <= now) {
-		impl->out->codec.written = impl->out->codec.hwq[0].value;
-		memmove(&impl->out->codec.hwq[0], &impl->out->codec.hwq[1],
-				(impl->out->codec.hwq_len - 1) * sizeof(impl->out->codec.hwq[0]));
-		impl->out->codec.hwq_len--;
+	while (out->codec.hwq_len > 0 && out->codec.hwq[0].deadline <= now) {
+		out->codec.written = out->codec.hwq[0].value;
+		memmove(&out->codec.hwq[0], &out->codec.hwq[1],
+				(out->codec.hwq_len - 1) * sizeof(out->codec.hwq[0]));
+		out->codec.hwq_len--;
 	}
-	hwq_arm(impl->out);
+	hwq_arm(out);
 }
 /* Runs on the control loop after a realtime write: retire the entries the
  * write covered, then arm the next one the ordinary way. */
 int rt_done_cb(struct spa_loop *loop, bool async, uint32_t seq,
 		const void *data, size_t size, void *user_data)
 {
-	struct impl *impl = user_data;
+	struct output *out = user_data;
 	const struct rt_done *done = data;
 	struct timespec ts;
 	uint64_t now;
@@ -809,15 +814,15 @@ int rt_done_cb(struct spa_loop *loop, bool async, uint32_t seq,
 	/* The codec has jumped to the newest level, so anything due between
 	 * the write and now collapses into it -- the same rule the
 	 * control-loop drain applies. */
-	while (impl->out->codec.hwq_len > 0 && impl->out->codec.hwq[0].deadline <= now) {
-		memmove(&impl->out->codec.hwq[0], &impl->out->codec.hwq[1],
-				(impl->out->codec.hwq_len - 1) * sizeof(impl->out->codec.hwq[0]));
-		impl->out->codec.hwq_len--;
+	while (out->codec.hwq_len > 0 && out->codec.hwq[0].deadline <= now) {
+		memmove(&out->codec.hwq[0], &out->codec.hwq[1],
+				(out->codec.hwq_len - 1) * sizeof(out->codec.hwq[0]));
+		out->codec.hwq_len--;
 	}
 
-	if (impl->out->codec.hwq_len == 0)
-		hold_update(impl);
-	hwq_arm(impl->out);
+	if (out->codec.hwq_len == 0)
+		hold_update(out);
+	hwq_arm(out);
 	return 0;
 }
 void hwq_arm(struct output *out)
@@ -838,12 +843,12 @@ void hwq_arm(struct output *out)
 		 * a rung of a ladder that describes a different control would
 		 * be a corruption, not a rounding. */
 		long step = out->codec.hwq[0].step >= 0 ? out->codec.hwq[0].step :
-			rt_amp_to_step(impl->out, out->codec.hwq[0].value);
+			rt_amp_to_step(out, out->codec.hwq[0].value);
 
 		/* No usable scale, so no direct write: the ordinary route
 		 * stays in charge, which is also the only route a device
 		 * without a control ever has. */
-		if (step >= 0 && rt_timer_ensure(impl->out) == 0) {
+		if (step >= 0 && rt_timer_ensure(out) == 0) {
 			/* Armed here, on the codec loop, from the queue: the
 			 * request reached this thread from the mixer's own data
 			 * loop, so no control loop hop sits between the cycle
@@ -855,7 +860,7 @@ void hwq_arm(struct output *out)
 			out->codec.pending = true;
 			{
 				uint64_t now = now_ns();
-				rt_arm_at(impl->out, rt_next_wake(out->codec.deadline, now));
+				rt_arm_at(out, rt_next_wake(out->codec.deadline, now));
 				pw_log_debug("rt arm: step %ld, deadline +%.3f ms",
 						step,
 						(double) (out->codec.deadline > now ?
@@ -910,7 +915,7 @@ int codec_request(void *user_data, uint64_t deadline_ns, bool raise)
 	 * the raise level, and remembering that would strand it there. */
 	if (raise && out->boost.sub && out->boost.restore_step < 0) {
 		long step;
-		if (rt_ctl_read(impl->out, &step))
+		if (rt_ctl_read(out, &step))
 			out->boost.restore_step = step;
 	}
 
@@ -976,28 +981,50 @@ int codec_request(void *user_data, uint64_t deadline_ns, bool raise)
 	 * against the intention -- noted rather than changed, because the
 	 * margin also serves the spacing rule below and the two are entangled
 	 * more deeply than looks obvious. */
-	margin = raise ? impl->raise_margin_ns : impl->lower_margin_ns;
+	margin = raise ? out->sink.raise_margin_ns : out->sink.lower_margin_ns;
 
 	if (!out->sink.sync) {
 		/* A sink whose hardware cannot be timed still has both edges to
-		 * meet, it just has nothing to aim them at.
+		 * meet, it just has no graph clock to aim them at.
 		 *
 		 * The software duck does not take effect where it is applied. It
 		 * lands on samples that are then written to the device, and those
 		 * are heard one buffer-depth later, so the hardware half has to
 		 * arrive with them rather than ahead of them. Where the sink
-		 * declares a distance the two halves can be aimed at it; where it
-		 * does not, and a Bluetooth output declares none because its level
-		 * is an AVRCP command whose latency is a D-Bus call, an over-the-air
-		 * round trip and whatever the headset decides, the only honest
-		 * instant is now, and the raise and the release both take it.
+		 * declares no distance at all -- a Bluetooth output declares none
+		 * on the clock because its level is an AVRCP command whose latency
+		 * is a D-Bus call, an over-the-air round trip and whatever the
+		 * headset decides -- the honest instant is now. But the sink does
+		 * declare a distance in its Latency param, and that one is the
+		 * route to the headset's DAC, so it is what the edge is aimed at:
+		 * the raise then lands with the first sample that needs it instead
+		 * of a hundred milliseconds early, boosting the music still in
+		 * flight, and the release waits for the last one instead of
+		 * arriving while it is still audible.
+		 *
+		 * Read at the instant the edge is armed and not remembered, since
+		 * the number belongs to the transport and a codec switch moves it.
+		 * What is left for the margins is only the command path, which
+		 * nothing publishes and every device answers differently.
 		 *
 		 * Absolute, because that is what the queue holds, the mixer hands
 		 * an instant and not an interval. A relative value here reads as a
 		 * deadline in 1970 and the entry sits for seventeen seconds. */
 		struct timespec ts;
+		int64_t lat = __atomic_load_n(&out->sink.declared_lat_ns,
+				__ATOMIC_RELAXED);
+
 		clock_gettime(CLOCK_MONOTONIC, &ts);
 		deadline_ns = (uint64_t) ts.tv_sec * 1000000000u + ts.tv_nsec;
+
+		if (lat > 0) {
+			deadline_ns += (uint64_t) lat;
+			if (impl->debug)
+				pw_log_info("no hardware stage on '%s'; the %s is aimed at "
+						"the declared %.1f ms",
+						out->sink.name, raise ? "raise" : "release",
+						(double) lat / 1e6);
+		}
 	}
 
 	/* Nokia's push, transcribed. Three things happen here that my earlier
@@ -1023,7 +1050,8 @@ int codec_request(void *user_data, uint64_t deadline_ns, bool raise)
 	written = vol_loadf(&out->codec.written);
 	if (out->codec.hwq_len == 0 && written >= 0.0f &&
 	    fabsf(desired - written) < 1e-6f) {
-		maemo_vol_state_set_hold(&out->vstate, false);
+		out->sink.owe_release = false;
+		hold_update_async(out);
 		return 0;
 	}
 
@@ -1116,15 +1144,39 @@ int codec_request(void *user_data, uint64_t deadline_ns, bool raise)
 				(double) ((int64_t) deadline_ns - (int64_t) asked_ns) / 1e6,
 				behind, (unsigned int) qlen_before);
 	}
-	hwq_arm(impl->out);
+
+	/* The release is in the queue now, so the graph is no longer needed to
+	 * meet it, the codec timer writes it on its own loop. Until this point
+	 * the hold was what kept a cycle coming. */
+	if (!raise && out->sink.owe_release) {
+		out->sink.owe_release = false;
+		hold_update_async(out);
+	}
+
+	hwq_arm(out);
 	return 0;
 }
+/* The drain runs on the codec thread and the level it writes is a node
+ * property, which is main-loop work, so both halves of the write are handed
+ * over rather than done here. Doing them here asserted on the device, inside
+ * the protocol marshalling of the info change. */
+static int route_write_cb(struct spa_loop *loop, bool async, uint32_t seq,
+		const void *data, size_t size, void *user_data)
+{
+	float amp;
+
+	(void) loop; (void) async; (void) seq;
+	if (size != sizeof(amp))
+		return 0;
+	memcpy(&amp, data, sizeof(amp));
+	write_route_volume(user_data, amp, false);
+	return 0;
+}
+
 void hw_timer_cb(void *data, uint64_t expirations)
 {
-	struct impl *impl = data;
+	struct output *out = data;
 
-	if (impl->out == NULL)
-		return;
 	uint64_t now, last_due = 0;
 	struct timespec ts;
 	float value = -1.0f;
@@ -1134,9 +1186,9 @@ void hw_timer_cb(void *data, uint64_t expirations)
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	now = (uint64_t) ts.tv_sec * 1000000000u + ts.tv_nsec;
 
-	if (impl->out->codec.hwq_len > SPA_N_ELEMENTS(impl->out->codec.hwq)) {
-		pw_log_error("hardware queue length out of range: %u", impl->out->codec.hwq_len);
-		impl->out->codec.hwq_len = 0;
+	if (out->codec.hwq_len > SPA_N_ELEMENTS(out->codec.hwq)) {
+		pw_log_error("hardware queue length out of range: %u", out->codec.hwq_len);
+		out->codec.hwq_len = 0;
 	}
 
 	/* Everything that is due is collapsed into the newest of them: two
@@ -1145,9 +1197,9 @@ void hw_timer_cb(void *data, uint64_t expirations)
 	 * Nokia's pruning -- "we can ignore volume events that came earlier
 	 * but should happen later than this" -- and it is what took his
 	 * write count from 8 to 4 on a burst of four clicks. */
-	while (impl->out->codec.hwq_len > 0 && impl->out->codec.hwq[0].deadline <= now) {
-		value = impl->out->codec.hwq[0].value;
-		last_due = impl->out->codec.hwq[0].deadline;
+	while (out->codec.hwq_len > 0 && out->codec.hwq[0].deadline <= now) {
+		value = out->codec.hwq[0].value;
+		last_due = out->codec.hwq[0].deadline;
 		/* Every due entry is drained before a single write is issued:
 		 * the codec jumps to the newest level, it does not visit the
 		 * intermediates on the way.
@@ -1157,14 +1209,14 @@ void hw_timer_cb(void *data, uint64_t expirations)
 		 * order. Swapping the tail to the front would leave the queue
 		 * unordered, and the entry armed next would be whichever
 		 * happened to be last rather than the one due soonest. */
-		memmove(&impl->out->codec.hwq[0], &impl->out->codec.hwq[1],
-				(impl->out->codec.hwq_len - 1) * sizeof(impl->out->codec.hwq[0]));
-		impl->out->codec.hwq_len--;
+		memmove(&out->codec.hwq[0], &out->codec.hwq[1],
+				(out->codec.hwq_len - 1) * sizeof(out->codec.hwq[0]));
+		out->codec.hwq_len--;
 		done++;
 	}
 
 	if (done == 0) {
-		hwq_arm(impl->out);
+		hwq_arm(out);
 		return;
 	}
 
@@ -1174,8 +1226,8 @@ void hw_timer_cb(void *data, uint64_t expirations)
 	}
 
 	pw_log_info("codec -> %.4f (%u due, %u still queued)",
-			(double) value, done, impl->out->codec.hwq_len);
-	impl->out->codec.written = value;
+			(double) value, done, out->codec.hwq_len);
+	out->codec.written = value;
 
 	/* Nothing in this queue is a user level: it is fed only by the
 	 * mixer's absolute-volume arming, so the drain never persists.
@@ -1183,14 +1235,15 @@ void hw_timer_cb(void *data, uint64_t expirations)
 	 * On a substituted port the mirror is worse than pointless: a route
 	 * param always lands on the control the route declares, which is the
 	 * one the substitution exists to keep still. */
-	if (!impl->out->boost.sub)
-		write_route_volume(impl->out, value, false);
+	if (!out->boost.sub)
+		spa_loop_invoke(pw_context_get_main_loop(out->impl->ctx)->loop,
+				route_write_cb, 0, &value, sizeof(value), true, out);
 
 	/* Nothing owed: the mixer may stop asking for the extra cycles it
 	 * only needed to arm this write. */
-	if (impl->out->codec.hwq_len == 0)
-		hold_update(impl);
-	hwq_arm(impl->out);
+	if (out->codec.hwq_len == 0)
+		hold_update_async(out);
+	hwq_arm(out);
 }
 int write_route_volume(struct output *out, float amp, bool save)
 {
@@ -1202,7 +1255,7 @@ int write_route_volume(struct output *out, float amp, bool save)
 	float vols[8];
 	uint32_t n = out->route.channels;
 
-	if (!dev_usable(impl->out)) {
+	if (!dev_usable(out)) {
 		pw_log_debug("no device resolved yet; level %.4f not written",
 				(double) amp);
 		return -ENODEV;

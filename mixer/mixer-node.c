@@ -10,7 +10,6 @@
  * plugin -- the core reaches everything else through it.
  */
 
-#include <stdio.h>
 #include "mixer-impl.h"
 
 #undef SPA_LOG_TOPIC_DEFAULT
@@ -368,9 +367,8 @@ static int mixer_node_port_set_mix_info(void *object,
 	if (peer_id == SPA_ID_INVALID) {
 		spa_log_debug(this->log, "mix info released: port %u", port_id);
 		if (port->vol != NULL) {
-			maemo_vol_port_cb cb = maemo_vol_port_cb_current();
-			if (cb != NULL)
-				cb(maemo_vol_port_cb_data(), port->vol->peer_id, NULL);
+			if (this->vstate != NULL && this->vstate->published != NULL)
+				this->vstate->published(this->vstate->published_data, port->vol->peer_id, NULL);
 			maemo_port_data_unref(port->vol);
 			port->vol = NULL;
 		}
@@ -386,9 +384,8 @@ static int mixer_node_port_set_mix_info(void *object,
 
 	spa_log_debug(this->log, "mix info: port %u peer %u", port_id, peer_id);
 	{
-		maemo_vol_port_cb cb = maemo_vol_port_cb_current();
-		if (cb != NULL)
-			cb(maemo_vol_port_cb_data(), peer_id, port->vol);
+		if (this->vstate != NULL && this->vstate->published != NULL)
+			this->vstate->published(this->vstate->published_data, peer_id, port->vol);
 	}
 	return 0;
 }

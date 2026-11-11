@@ -467,8 +467,17 @@ int mixer_node_process(void *object)
 			 * arrives after the sound. So absolute samples in this
 			 * cycle, with the codec not yet up, are a raise; the word
 			 * says what to aim at and when to come back down. */
+			/* The flag is a latch, and deliberately so: a raise is
+			 * armed once for a stretch of absolute playback, not
+			 * once per cycle, and only the end of that stretch
+			 * arms the release. A stream that stays running keeps
+			 * the codec up, which is the point rather than an
+			 * oversight, and the release is guaranteed because the
+			 * word says so when the stream stops, whether that is
+			 * an info change or the stream being destroyed. */
 			ready = abs_data ? !this->abs_armed :
 				(!abs_now && abs_now != this->abs_armed);
+
 
 			if (ready) {
 				uint64_t off;
@@ -538,8 +547,7 @@ int mixer_node_process(void *object)
 				 * matter what the word says, because the word can
 				 * be a cycle behind the audio it describes. */
 				this->abs_armed = abs_data || abs_now;
-				maemo_vol_request_codec_at(this->vstate, abs_now, off, rate, base);
-			}
+				maemo_vol_request_codec_at(this->vstate, abs_now, off, rate, base);			}
 		}
 	}
 

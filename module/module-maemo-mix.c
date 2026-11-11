@@ -61,7 +61,7 @@
 
 #include "maemo-mix-internal.h"
 
-static void mixer_hold_property(struct impl *impl, bool hold);
+static void mixer_hold_property(struct output *out, bool hold);
 
 /* Let the graph go only if nothing is playing.
  *
@@ -72,7 +72,7 @@ static void mixer_hold_property(struct impl *impl, bool hold);
  * property makes the core recalculate the graph, and a recalculation is
  * the scheduler re-deciding who runs when, which is exactly the wrong
  * thing to do in the same instant as a codec write. */
-void hold_update(struct impl *impl);
+void hold_update(struct output *out);
 
 
 /* ---- the level ---- */
@@ -123,7 +123,7 @@ void apply_silence(struct output *out)
 	bool silent = maemo_vol_map_is_silence(out->map, impl->slider_step);
 	bool abs = vol_loadb(&out->boost.active);
 
-	set_level(impl->out, (silent && !abs) ? 0.0f : 1.0f);
+	set_level(out, (silent && !abs) ? 0.0f : 1.0f);
 }
 
 /* ---- the ladder ---- */
@@ -154,41 +154,29 @@ static void ensure_mixer_node(struct output *o);
 static void stream_add(struct impl *impl, struct pw_impl_node *node);
 
 struct stream {
-	struct spa_list link;
+	struct spa_list link;	/* on impl->streams */
 	struct impl *impl;
 	struct pw_impl_node *node;
 	struct spa_hook listener;
 
-	/* The peer ids of this stream's ports, as reported by the Port
-	 * globals the core registers. A stereo stream has two, and the
-	 * absolute bit has to reach both -- leaving one at the duck is a
-	 * channel that does not match the other. */
-	uint32_t peer[8];
-	unsigned int n_peer;
+	/* The output this stream belongs to, which is the output whose mixer
+	 * or sink it is linked to and not the output the module happens to
+	 * consider current: a click on the built-in speaker while music plays
+	 * over the headset has to duck the speaker and leave the headset
+	 * alone. NULL until the stream has a target to be matched. */
+	struct output *out;
+
 	bool absolute;
 	bool running;
 };
 
-static void stream_add_peer(struct impl *impl, struct pw_impl_node *node,
-		uint32_t peer_id);
 static void stream_apply(struct stream *st);
 
 static void port_published(void *user_data, uint32_t peer_id,
 		struct maemo_port_data *data);
+static struct stream *stream_for_peer(struct impl *impl, uint32_t peer_id);
+static void duck_publish(struct output *out);
 
-
-/* Runs on the control loop, invoked by the mixer from the data loop.
- *
- * All it does is remember the absolute deadline and arm the timer. It does
- * not write the codec: the mixer said *when*, and honouring that means
- * arming a timer rather than acting now. Doing the write here would make
- * the hardware half land whenever the control loop happened to get to it,
- * which is the error this whole arrangement exists to remove. */
-/* Arm the timer for whichever request is due first. Re-armed on every push
- * because a later-arriving entry can be due earlier than the one already
- * armed, and a timer can only be set for one instant at a time. */
-/* Forward: the realtime path hands the queue back to the control loop,
- * which re-arms through the ordinary route. */
 
 
 
@@ -282,7 +270,7 @@ static void publish_target_on(struct impl *impl, struct pw_impl_node *node)
 void publish_target(struct output *out)
 {
 	struct impl *impl = out->impl;
-	publish_target_on(impl, find_sink_node(impl->out));
+	publish_target_on(impl, find_sink_node(out));
 }
 
 /* ---- the user's slider ---- */
@@ -558,25 +546,49 @@ static int sink_name_match(void *data, struct pw_global *global)
  * So: hold while any stream runs, release only when none do. The property
  * write is skipped when the value is unchanged, so this costs a
  * recalculation on a real transition and nothing otherwise. */
-void hold_update(struct impl *impl)
+static int hold_update_invoke(struct spa_loop *loop, bool async, uint32_t seq,
+		const void *data, size_t size, void *user_data)
 {
-	bool hold = impl->out->n_running > 0;
-	maemo_vol_state_set_hold(&impl->out->vstate, hold);
-	mixer_hold_property(impl, hold);
+	(void) loop; (void) async; (void) seq; (void) data; (void) size;
+	hold_update(user_data);
+	return 0;
 }
 
-static void mixer_hold_property(struct impl *impl, bool hold)
+/* Recompute the hold from a thread that is not the main loop.
+ *
+ * The hold is a node property, and a property write marshals an info change
+ * to every protocol client, which is main-loop work and asserts if it is
+ * done elsewhere -- on the device it did assert, from the codec thread, in
+ * pw_impl_node_update_properties(). So the thread that owes the change says
+ * so on the main loop instead of doing it itself.
+ */
+void hold_update_async(struct output *out)
+{
+	struct impl *impl = out->impl;
+	struct spa_loop *loop = pw_context_get_main_loop(impl->ctx)->loop;
+
+	spa_loop_invoke(loop, hold_update_invoke, 0, NULL, 0, true, out);
+}
+
+void hold_update(struct output *out)
+{
+	bool hold = out->n_running > 0 || out->sink.owe_release;
+	maemo_vol_state_set_hold(&out->vstate, hold);
+	mixer_hold_property(out, hold);
+}
+
+static void mixer_hold_property(struct output *out, bool hold)
 {
 	struct pw_properties *props;
 
-	if (impl->out->sink.mixer == NULL || impl->out->sink.hold == hold)
+	if (out->sink.mixer == NULL || out->sink.hold == hold)
 		return;
 
-	impl->out->sink.hold = hold;
+	out->sink.hold = hold;
 	props = pw_properties_new(PW_KEY_NODE_ALWAYS_PROCESS,
 			hold ? "true" : "false",
 			PW_KEY_NODE_RELIABLE, "true", NULL);
-	pw_impl_node_update_properties(impl->out->sink.mixer, &props->dict);
+	pw_impl_node_update_properties(out->sink.mixer, &props->dict);
 	pw_properties_free(props);
 }
 
@@ -594,6 +606,103 @@ struct pw_impl_node *find_sink_node(struct output *out)
 
 	pw_context_for_each_global(out->impl->ctx, sink_name_match, &f);
 	return f.node;
+}
+
+/* The distance the output sink declares for its own hardware, in
+ * nanoseconds, read live out of the node's Latency param.
+ *
+ * Only an output with no hardware stage to aim at needs it. An ALSA sink
+ * puts its distance on the graph clock, which is what the mixer already
+ * reads, and its Latency param is a token; a Bluetooth sink does the
+ * opposite, it reports clock.delay 0 and puts the whole distance here --
+ * packet delay plus codec delay plus transport delay, which is how far a
+ * sample is from the headset's DAC and therefore when a gain change has to
+ * arrive to cover it.
+ *
+ * Read on demand and never remembered, because the number belongs to the
+ * transport and not to the node: a codec switch or a headset that resizes
+ * its own buffer moves it mid-session, and BlueZ says nothing when it does.
+ * The read is a synchronous in-process param enumeration and this runs on
+ * the main loop, which is the loop the sink node lives in.
+ *
+ * The param also reads zero before the transport exists at all, so zero is
+ * reported as "nothing declared" and the edge takes the plain now it used
+ * to rather than an aim of zero, which would be a deadline in 1970. */
+struct lat_read {
+	int64_t ns;
+};
+
+static void latency_result(void *data, int seq, int res, uint32_t id,
+			   const void *retval)
+{
+	struct lat_read *r = data;
+	const struct spa_result_node_params *p = retval;
+	const struct spa_pod_prop *prop;
+	int64_t v;
+
+	(void) seq;
+
+	if (res != 0 || id != SPA_RESULT_TYPE_NODE_PARAMS || p == NULL)
+		return;
+	if (p->id != SPA_PARAM_Latency || p->param == NULL)
+		return;
+
+	prop = spa_pod_find_prop(p->param, NULL, SPA_PARAM_LATENCY_maxNs);
+	if (prop == NULL)
+		prop = spa_pod_find_prop(p->param, NULL, SPA_PARAM_LATENCY_minNs);
+	if (prop == NULL)
+		return;
+	if (spa_pod_get_long(&prop->value, &v) < 0)
+		return;
+	if (v > r->ns)
+		r->ns = v;
+}
+
+/* Refresh the sink's declared distance into the output.
+ *
+ * Called from the control loop, never from the codec thread: on a Bluetooth
+ * sink the node belongs to a client and reading a param from it is a
+ * synchronous trip to another process, which is a stall in a realtime thread
+ * and an assertion in some implementations. The value is only ever a number
+ * afterwards, and the deadline arithmetic reads the number.
+ */
+void latency_refresh(struct output *out)
+{
+	int64_t ns = 0;
+
+	if (read_declared_latency(out, &ns) == 0)
+		__atomic_store_n(&out->sink.declared_lat_ns, ns, __ATOMIC_RELAXED);
+}
+
+int read_declared_latency(struct output *out, int64_t *ns)
+{
+	static const struct spa_node_events events = {
+		SPA_VERSION_NODE_EVENTS,
+		.result = latency_result,
+	};
+	struct pw_impl_node *sn = find_sink_node(out);
+	struct spa_node *node;
+	struct lat_read r = { 0 };
+	struct spa_hook l;
+
+	if (sn == NULL)
+		return -ENOENT;
+
+	node = pw_impl_node_get_implementation(sn);
+	if (node == NULL)
+		return -ENOENT;
+
+	spa_node_add_listener(node, &l, &events, &r);
+	/* max = 1, not 0: a client node's implementation refuses a zero
+	 * count where the SPA core reads it as unlimited. */
+	spa_node_enum_params(node, 0, SPA_PARAM_Latency, 0, 1, NULL);
+	spa_hook_remove(&l);
+
+	if (r.ns <= 0)
+		return -ENOENT;
+
+	*ns = r.ns;
+	return 0;
 }
 
 void read_sync_flag(struct output *out)
@@ -628,16 +737,16 @@ void read_sync_flag(struct output *out)
 	 * might be connected. Declared per node the way the ladder is, and
 	 * falling back to the module arguments when the node says nothing. */
 	v = pw_properties_get(p, "x-maemo.volume.raise-margin-usec");
-	impl->raise_margin_ns = v != NULL ? strtoll(v, NULL, 10) * 1000
+	out->sink.raise_margin_ns = v != NULL ? strtoll(v, NULL, 10) * 1000
 					 : impl->raise_margin_default;
 	v = pw_properties_get(p, "x-maemo.volume.lower-margin-usec");
-	impl->lower_margin_ns = v != NULL ? strtoll(v, NULL, 10) * 1000
+	out->sink.lower_margin_ns = v != NULL ? strtoll(v, NULL, 10) * 1000
 					 : impl->lower_margin_default;
 
 	pw_log_info("sink '%s' margins: raise %lld us, lower %lld us%s",
 			out->sink.name,
-			(long long) (impl->raise_margin_ns / 1000),
-			(long long) (impl->lower_margin_ns / 1000),
+			(long long) (out->sink.raise_margin_ns / 1000),
+			(long long) (out->sink.lower_margin_ns / 1000),
 			(pw_properties_get(p, "x-maemo.volume.raise-margin-usec") ||
 			 pw_properties_get(p, "x-maemo.volume.lower-margin-usec"))
 			? "" : " (module default)");
@@ -765,9 +874,14 @@ static int card_walk_cb(void *data, struct pw_global *global)
 
 static void output_free(struct output *o)
 {
-	if (o->sink.mixer != NULL)
-		pw_impl_node_destroy(o->sink.mixer);
-	maemo_vol_state_unregister(&o->vstate);
+	struct pw_impl_node *node = o->sink.mixer;
+
+	/* Same reason as retire_mixer: the destroy re-enters the global
+	 * handlers, and a pointer left set behind is a second destroy. */
+	o->sink.mixer = NULL;
+	if (node != NULL)
+		pw_impl_node_destroy(node);
+	maemo_route_port_watches_clear(o);
 	if (o->ladder_cache != NULL)
 		maemo_ladder_cache_free(o->ladder_cache);
 	spa_list_remove(&o->link);
@@ -814,78 +928,66 @@ static void ensure_mixer_node(struct output *o)
 	if (!impl->vsink_enable || o->sink.mixer != NULL)
 		return;
 
-	/* Register before the node exists, not after: the mixer is
-	 * instantiated while the node is being created, and it resolves the
-	 * state it reads by the name the node carries. Registered afterwards,
-	 * that lookup finds nothing at the moment it runs and falls back to
-	 * the module's own state, so the level and the duck this output
-	 * publishes never reach the mixer that is mixing it. */
-	maemo_vol_state_register(o->mixer_name, &o->vstate);
+	/* The mixer instances do not know which output they belong to and cannot
+	 * find out, so the state is handed to them by address once the node and
+	 * its ports exist; see maemo_route_handoff_state(). */
 
 	if (create_virtual_sink(o, o->mixer_name) < 0) {
 		pw_log_error("could not create a mixer for %s", o->mixer_name);
-		maemo_vol_state_unregister(&o->vstate);
 		return;
 	}
 
-	/* The timer that meets a codec deadline belongs to the output whose
-	 * queue it drains. */
-	o->codec.hw_timer = pw_loop_add_timer(
-			pw_context_get_main_loop(impl->ctx), hw_timer_cb, impl);
-}
+	maemo_route_handoff_state(o);
 
-void output_adopt(struct impl *impl, struct output *o)
-{
-	struct output *prev = impl->out;
-
-	if (o == NULL)
-		return;
-
-	/* Being current and being adopted are not the same question, and the
-	 * single test that covered both lost a case: the first card to appear
-	 * is made current so the module has something to point at, and when
-	 * the policy then announces that same card the adoption returned as a
-	 * no-op, so the card the user is heard on never got a node at all.
-	 * The node is therefore ensured whatever the ordering, and only the
-	 * hand-over is skipped when nothing actually changed. */
-
-	/* The node comes with the adoption rather than with the card: until
-	 * the policy says this card is the one being heard on, a sink for it
-	 * would only be another candidate for streams to land on wrong. */
-	ensure_mixer_node(o);
-
-	/* Exactly one mixer node at a time. Streams follow the default
-	 * output, so a node left behind for a card that is no longer the one
-	 * being heard on is only a sink with no route for something to land
-	 * on, which is how a click gets raised with nothing left to lower. */
-	if (prev == o)
-		return;		/* already current, and the node exists now */
-
-	if (prev != NULL && prev->sink.mixer != NULL) {
-		pw_log_info("retiring the mixer for %s", prev->mixer_name);
-		maemo_vol_state_unregister(&prev->vstate);
-		pw_impl_node_destroy(prev->sink.mixer);
-		prev->sink.mixer = NULL;
-		prev->sink.bound_id = 0;
-	}
-
-	impl->out = o;
-	maemo_vol_state_attach(&o->vstate, port_published, impl);
-
-	/* The way back from this output's mixer to its codec, armed against
-	 * the main loop until the thread exists and against the thread's own
-	 * loop afterwards. Per state rather than per module: with two cards
-	 * live, a request from one mixer must never be delivered to whichever
-	 * output the module happens to consider current. */
+	/* The state this output publishes has to reach the mixer that is mixing
+	 * it, and the way back from that mixer to this output's codec has to be
+	 * armed against the main loop until the thread exists. Per state and
+	 * per output: with a card live for each sink, a request from one mixer
+	 * must never be delivered to whichever output the module happens to
+	 * consider current. */
+	maemo_vol_state_attach(&o->vstate, port_published, o);
 	{
 		struct pw_loop *ml = pw_context_get_main_loop(impl->ctx);
 		maemo_vol_state_arm(&o->vstate, ml->loop, codec_request, o);
 	}
 
+	/* The timer that meets a codec deadline belongs to the output whose
+	 * queue it drains, so it is handed the output and not the module: a
+	 * timer that resolved `the output` at expiry was draining whichever card
+	 * the policy had chosen last, not the one that armed it.
+	 *
+	 * Only if the output does not already have one, because a card that
+	 * goes off and comes back re-ensures its mixer and a second timer on the
+	 * same queue would drain it twice. */
+	if (o->codec.hw_timer == NULL)
+		o->codec.hw_timer = pw_loop_add_timer(
+				pw_context_get_main_loop(impl->ctx), hw_timer_cb, o);
+
 	/* A thread only where there is a deadline to meet, which means a
 	 * control this output can write. */
-	if (impl->vsink_enable && !o->codec.running)
+	if (!o->codec.running)
 		codec_thread_start(o);
+}
+
+void output_adopt(struct impl *impl, struct output *o)
+{
+	if (o == NULL)
+		return;
+
+	/* Every output carries its own node, its own published state and its
+	 * own way back to its own codec, so adoption is not a hand-over of
+	 * machinery and nothing is retired on the way out. It only says which
+	 * output the slider, the level publication and the route announcements
+	 * belong to from now on.
+	 *
+	 * Retiring the previous output's node was the old single-mixer idea and
+	 * it cost more than it bought: the card that stopped being current lost
+	 * its sink, its hold state and its duck, so a click on the built-in
+	 * speaker while music played over the headset had nothing to be
+	 * ducked against. */
+	ensure_mixer_node(o);
+
+	impl->out = o;
 }
 
 static void output_new(struct impl *impl, struct pw_impl_device *dev)
@@ -900,7 +1002,7 @@ static void output_new(struct impl *impl, struct pw_impl_device *dev)
 	o->impl = impl;
 	o->card_dev = dev;
 	o->enumerated = true;
-	spa_list_init(&o->streams);
+	spa_list_init(&o->port_watches);
 
 	/* The rung amplitude has to start at unity, not at zero: until a
 	 * target arrives this is both the codec target and the duck, and a
@@ -922,6 +1024,8 @@ static void output_new(struct impl *impl, struct pw_impl_device *dev)
 		return;
 	}
 
+	o->sink.raise_margin_ns = impl->raise_margin_default;
+	o->sink.lower_margin_ns = impl->lower_margin_default;
 	maemo_vol_state_init(&o->vstate);
 
 	maemo_card_name(dev, card, sizeof(card));
@@ -932,21 +1036,22 @@ static void output_new(struct impl *impl, struct pw_impl_device *dev)
 	 * an Audio/Sink, so a node per card is a candidate per card in the
 	 * default-sink election, and a stream that lands on a node with no
 	 * route, no control and no codec thread raises the codec with nothing
-	 * left to lower it, which is a click that never comes back down. The
-	 * node comes with adoption, in output_adopt(). */
+	 * left to lower it, which is a click that never comes back down.
+	 *
+	 * The node comes when the card can actually be played on, which is an
+	 * event and not a guess, a sink node for this device appearing, and it
+	 * goes away with that node. A card that is off, an HDMI with nothing
+	 * plugged into it, never offers a sink and so never gets a mixer. */
 	pw_log_info("output for card %s: recorded as %s", card, o->mixer_name);
 
 	pw_impl_device_add_listener(dev, &o->card_dev_hook, &card_dev_events, o);
 	spa_list_append(&impl->outputs, &o->link);
 
 	/* The first card to appear is the current output until an
-	 * announcement says otherwise, but "current" is only a pointer: no
-	 * node, no thread, no state registration, because a card that nobody
-	 * has chosen must not offer a sink to the default-sink election. */
-	if (impl->out == NULL) {
+	 * announcement says otherwise. "Current" only says which output the
+	 * slider and the announcements belong to now. */
+	if (impl->out == NULL)
 		impl->out = o;
-		maemo_vol_state_attach(&o->vstate, port_published, impl);
-	}
 }
 
 /* Reconcile the outputs with the cards that exist. Called after an
@@ -993,12 +1098,53 @@ static void on_global_added(void *data, struct pw_global *global)
 	 * the mixer later reports as the peer of a mix port. That is the
 	 * whole identification: no private headers, no guessing from
 	 * neighbouring ids, no reaching into a node's internals. */
-	if (pw_global_is_type(global, PW_TYPE_INTERFACE_Port)) {
-		struct pw_impl_port *port = pw_global_get_object(global);
-		struct pw_impl_node *owner = port != NULL ?
-			pw_impl_port_get_node(port) : NULL;
-		if (owner != NULL)
-			stream_add_peer(impl, owner, pw_global_get_id(global));
+	/* Ownership from the link, which is the rule.
+	 *
+	 * A link names both ends, the mixer on one side and the stream on the
+	 * other, so this event answers "whose stream is this" without waiting
+	 * for the mixer to tell us -- and we cannot wait for it, because a mix
+	 * handle learns its peer before it is given the state to publish
+	 * through, so a claim that depended on its publication would arrive
+	 * after the thing it was meant to describe, or not at all.
+	 */
+	if (pw_global_is_type(global, PW_TYPE_INTERFACE_Link)) {
+		struct pw_impl_link *lnk = pw_global_get_object(global);
+		struct pw_impl_port *ip = lnk != NULL ?
+			pw_impl_link_get_input(lnk) : NULL;
+		struct pw_impl_port *op = lnk != NULL ?
+			pw_impl_link_get_output(lnk) : NULL;
+		struct pw_impl_node *mix = ip != NULL ?
+			pw_impl_port_get_node(ip) : NULL;
+		struct pw_impl_node *sn = op != NULL ?
+			pw_impl_port_get_node(op) : NULL;
+		struct output *o;
+
+		if (mix == NULL || sn == NULL)
+			return;
+
+		spa_list_for_each(o, &impl->outputs, link) {
+			struct stream *st;
+
+			if (o->sink.mixer != mix)
+				continue;
+			spa_list_for_each(st, &impl->streams, link) {
+				if (st->node != sn)
+					continue;
+				if (st->out != o) {
+					st->out = o;
+					pw_log_info("stream '%s' is linked to %s",
+							pw_properties_get(
+								pw_impl_node_get_properties(st->node),
+								PW_KEY_NODE_NAME) ?: "?",
+							o->mixer_name);
+					stream_apply(st);
+
+					duck_publish(o);
+				}
+				break;
+			}
+			break;
+		}
 		return;
 	}
 
@@ -1040,9 +1186,88 @@ static void on_global_added(void *data, struct pw_global *global)
 	publish_target_on(impl, node);
 }
 
+/* The card's own sink went away, so the mixer in front of it has nothing to
+ * write to, nothing to duck and no level to remember, and it goes with it.
+ * The output stays, it is the card, and a card that comes back gets its
+ * mixer again when its sink reappears. */
+static void retire_mixer(struct output *o)
+{
+	struct pw_impl_node *node = o->sink.mixer;
+
+	if (node == NULL)
+		return;
+
+	pw_log_info("the sink for %s is gone; retiring its mixer", o->mixer_name);
+
+	/* Cleared before the destroy, not after: destroying the mixer removes
+	 * its global, that removal comes back through on_global_removed on this
+	 * very stack frame, and if the pointer is still set the re-entrant call
+	 * destroys the same node a second time, which is a double free of the
+	 * node's properties and an abort. */
+	o->sink.mixer = NULL;
+	o->sink.bound_id = 0;
+	o->sink.hold = false;
+
+	pw_impl_node_destroy(node);
+}
+
+static void on_global_removed(void *data, struct pw_global *global)
+{
+	struct impl *impl = data;
+	struct pw_impl_node *node;
+	const struct pw_properties *p;
+	const char *klass, *dev, *name;
+	struct output *o;
+
+	if (!pw_global_is_type(global, PW_TYPE_INTERFACE_Node))
+		return;
+
+	node = pw_global_get_object(global);
+	if (node == NULL)
+		return;
+
+	p = pw_impl_node_get_properties(node);
+	if (p == NULL)
+		return;
+
+	klass = pw_properties_get(p, PW_KEY_MEDIA_CLASS);
+	if (klass == NULL || strcmp(klass, "Audio/Sink") != 0)
+		return;
+
+	/* Our own mixer is an Audio/Sink too, and it carries a device.id as
+	 * well -- the policy has to find it by card -- so what tells the two
+	 * apart is the name we gave it, not the presence of a device. */
+	dev = pw_properties_get(p, PW_KEY_DEVICE_ID);
+	if (dev == NULL)
+		return;
+
+	name = pw_properties_get(p, PW_KEY_NODE_NAME) ?: "?";
+
+	spa_list_for_each(o, &impl->outputs, link) {
+		struct pw_global *g;
+		char id[32];
+
+		if (o->sink.mixer == NULL || o->card_dev == NULL)
+			continue;
+		if (node == o->sink.mixer)
+			continue;
+		g = pw_impl_device_get_global(o->card_dev);
+		if (g == NULL)
+			continue;
+		snprintf(id, sizeof(id), "%u", pw_global_get_id(g));
+		if (strcmp(id, dev) != 0)
+			continue;
+
+		pw_log_info("sink '%s' for %s went away", name, o->mixer_name);
+		retire_mixer(o);
+		return;
+	}
+}
+
 static const struct pw_context_events context_events = {
 	PW_VERSION_CONTEXT_EVENTS,
 	.global_added = on_global_added,
+	.global_removed = on_global_removed,
 };
 
 /* ---- absolute streams ----
@@ -1081,7 +1306,7 @@ static void hw_gate(struct output *out, bool on)
 	struct spa_pod_frame f[2];
 	const struct spa_pod *param;
 
-	if (!dev_usable(impl->out))
+	if (!dev_usable(out))
 		return;
 
 	spa_pod_builder_push_object(&b, &f[0], SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
@@ -1098,15 +1323,21 @@ static void hw_gate(struct output *out, bool on)
 		pw_log_info("hardware volume gate %s", on ? "up" : "down");
 }
 
-static void duck_publish(struct impl *impl)
+static void duck_publish(struct output *out)
 {
+	struct impl *impl = out->impl;
 	bool active = false;
-	bool was_active = impl->out->boost.active;
+	bool was_active = out->boost.active;
 	struct stream *st;
 
 	{
 		unsigned n = 0, any = 0;
-		spa_list_for_each(st, &impl->out->streams, link) {
+		spa_list_for_each(st, &impl->streams, link) {
+			/* Streams are tracked module-wide and owned by the output
+			 * their link landed on; a stream that has not linked yet
+			 * belongs to nobody and is counted by nobody. */
+			if (st->out != out)
+				continue;
 			if (st->running)
 				any++;
 			if (st->absolute && st->running) {
@@ -1114,8 +1345,14 @@ static void duck_publish(struct impl *impl)
 				n++;
 			}
 		}
-		impl->out->n_running = any;
-		hold_update(impl);
+		out->n_running = any;
+		/* An absolute stretch has begun: however it ends, in a stream
+		 * going idle or in the client destroying it, the codec is owed
+		 * its way back and the graph owes the mixer a cycle to arm it
+		 * in. Cleared when the release is queued. */
+		if (active)
+			out->sink.owe_release = true;
+		hold_update(out);
 	}
 
 	/* The duck is the ladder's amplitude for the current rung, not a
@@ -1136,7 +1373,7 @@ static void duck_publish(struct impl *impl)
 	/* Opening: start fresh on slider moves. Only here -- see codec_request
 	 * for why a readback taken on a later overlapping stream is poison. */
 	if (active && !was_active) {
-		hw_gate(impl->out, true);
+		hw_gate(out, true);
 		/* Nothing is remembered, so the release restores the amplitude
 		 * the ladder is holding, which is the only thing that may
 		 * legitimately move the codec while no absolute stream plays. A
@@ -1144,26 +1381,26 @@ static void duck_publish(struct impl *impl)
 		 * carries a volume only when the port declares a control for it
 		 * and no port does now, so it answered unknown on every card and
 		 * the release has been taking the ladder's value all along. */
-		vol_storef(&impl->out->boost.restore, -1.0f);
-		vol_storeb(&impl->out->boost.slider_during, false);
+		vol_storef(&out->boost.restore, -1.0f);
+		vol_storeb(&out->boost.slider_during, false);
 		/* On a substituted port the step read at the bind is the only
 		 * record of what to put back, so the opening edge leaves it
 		 * alone; on the ordinary path the remembered level is the
 		 * amplitude above and this step belongs to nothing. */
-		if (!impl->out->boost.sub)
-			impl->out->boost.restore_step = -1;
+		if (!out->boost.sub)
+			out->boost.restore_step = -1;
 	}
 	if (!active && was_active) {
 		/* Lifted on the edge, not after the restore write lands: the
 		 * release is meant to be announced, that is the level the user
 		 * is left at, and the script that used to do this said so. */
-		hw_gate(impl->out, false);
+		hw_gate(out, false);
 	}
 	if (!active) {
-		vol_storef(&impl->out->boost.restore, -1.0f);
-		vol_storeb(&impl->out->boost.slider_during, false);
-		if (!impl->out->boost.sub)
-			impl->out->boost.restore_step = -1;
+		vol_storef(&out->boost.restore, -1.0f);
+		vol_storeb(&out->boost.slider_during, false);
+		if (!out->boost.sub)
+			out->boost.restore_step = -1;
 	}
 
 	/* The invariant is `duck x MAX == slider level`, and MAX is the top
@@ -1171,25 +1408,25 @@ static void duck_publish(struct impl *impl)
 	 * divided by that ceiling. With the ladder's top at -9 dB this is a
 	 * third less attenuation than before, and the notification lands at
 	 * the loudest the slider can produce instead of above it. */
-	vol_storeb(&impl->out->boost.active, active);
-	apply_silence(impl->out);
+	vol_storeb(&out->boost.active, active);
+	apply_silence(out);
 	{
 		float duck = 1.0f;
-		if (active && impl->out->boost.sub)
+		if (active && out->boost.sub)
 			/* Resolved at bind from the two steps; -1 means the
 			 * stage could not be read, and guessing a ratio is
 			 * worse than not ducking at all. */
-			duck = impl->out->boost.duck >= 0.0f ? impl->out->boost.duck : 1.0f;
+			duck = out->boost.duck >= 0.0f ? out->boost.duck : 1.0f;
 		else if (active)
-			duck = maemo_vol_map_is_silence(impl->out->map,
+			duck = maemo_vol_map_is_silence(out->map,
 					impl->slider_step) ?
-				0.0f : impl->out->codec.amp / impl->out->boost.max;
+				0.0f : out->codec.amp / out->boost.max;
 		if (duck > 1.0f)
 			duck = 1.0f;
-		maemo_vol_state_publish(&impl->out->vstate, duck, active);
+		maemo_vol_state_publish(&out->vstate, duck, active);
 		pw_log_info("absolute volume %s (duck %.4f = %.4f / %.4f)",
 				active ? "ON" : "off", (double) duck,
-				(double) impl->out->codec.amp, (double) impl->out->boost.max);
+				(double) out->codec.amp, (double) out->boost.max);
 	}
 
 	/* Arm the codec here, on the stream's own state change.
@@ -1216,79 +1453,114 @@ static void duck_publish(struct impl *impl)
 		 * in the word above, the graph is held up so the mixer is
 		 * certainly running to notice it, and the mixer comes back
 		 * with an absolute deadline. */
-		maemo_vol_state_set_hold(&impl->out->vstate, true);
-		mixer_hold_property(impl, true);
+		maemo_vol_state_set_hold(&out->vstate, true);
+		mixer_hold_property(out, true);
 	}
 }
 
-/* Push this stream's absolute bit onto every port it owns.
+/* State this stream's absolute bit on every mix port of its output that
+ * belongs to it.
  *
- * Called whenever either half changes -- the bit, or the set of ports -- so
- * neither order of arrival matters: the Port globals can precede the mixer's
- * publication or follow it, and the last writer states the truth either way. */
+ * Called whenever either half changes, the bit or the set of ports, so the
+ * order of arrival does not matter and the last writer states the truth. */
+
+
+/* Which stream does this peer id belong to, asked when it is needed rather
+ * than remembered in advance.
+ *
+ * The mixer hands us the peer id of the port that landed on it, and that id
+ * is the global id of a port of the stream, so the answer is in the object
+ * graph already, global -> port -> node -> the stream tracking that node.
+ * Nothing has to arrive before anything else, nothing has to be sized, and
+ * nothing can go stale, because the question is asked of the live graph each
+ * time.
+ */
+static struct stream *stream_for_peer(struct impl *impl, uint32_t peer_id)
+{
+	struct pw_global *g = pw_context_find_global(impl->ctx, peer_id);
+	struct pw_impl_port *port;
+	struct pw_impl_node *node;
+	struct stream *st;
+
+	if (g == NULL || !pw_global_is_type(g, PW_TYPE_INTERFACE_Port))
+		return NULL;
+	port = pw_global_get_object(g);
+	if (port == NULL)
+		return NULL;
+	node = pw_impl_port_get_node(port);
+	if (node == NULL)
+		return NULL;
+
+	spa_list_for_each(st, &impl->streams, link)
+		if (st->node == node)
+			return st;
+	return NULL;
+}
+
 static void stream_apply(struct stream *st)
 {
-	struct impl *impl = st->impl;
-	unsigned int i, j;
+	struct output *out = st->out;
+	unsigned int j;
+
+	/* No output means the stream has not been linked to anybody's mixer
+	 * yet: there is no port to mark and no absolute claim to make. */
+	if (out == NULL)
+		return;
 
 	/* What kind of stream this is comes from the node's own property and is
 	 * true from the moment the node exists, so read it here rather than
 	 * carry what the last info change happened to see. With a cached stream
 	 * the info change arrives at activation, which is after the graph
 	 * already holds the first samples, and a mark that lands after the data
-	 * it describes makes the raise follow the sound instead of leading it.
-	 * The mark is inert on its own: it says what a port is, the data is what
-	 * says something is happening. */
+	 * it describes makes the raise follow the sound instead of leading it. */
 	{
 		const struct pw_properties *p = pw_impl_node_get_properties(st->node);
 		const char *a = pw_properties_get(p, "x-maemo.volume.absolute");
 		st->absolute = a != NULL && strcmp(a, "1") == 0;
 	}
 
-	/* The table is keyed by the stream's peer ids, which are known as soon as
-	 * the node's ports are published and do not depend on a link existing.
-	 * That is the whole point: the answer is here before the first buffer of
-	 * a play, whereas the port flag can only be set once the port exists and
-	 * the main loop has got round to it. */
-	for (i = 0; i < st->n_peer; i++) {
-		if (st->absolute) {
-			maemo_vol_state_abs_peer_add(&impl->out->vstate, st->peer[i]);
-		} else {
-			maemo_vol_state_abs_peer_remove(&impl->out->vstate, st->peer[i]);
-		}
-	}
+	/* Walk this output's mix ports and ask each one whose it is. Every port
+	 * of the stream is covered because every port that linked here appears
+	 * here, and a stereo pair cannot end up with one channel absolute and
+	 * the other ducked. */
+	for (j = 0; j < out->n_peers; j++) {
+		uint32_t pid = out->peers[j].peer_id;
 
-	/* Every object for that peer, not the first: see peer_drop(). */
-	for (i = 0; i < st->n_peer; i++) {
-		for (j = 0; j < impl->out->n_peers; j++) {
-			if (impl->peers[j].peer_id != st->peer[i])
-				continue;
-			maemo_port_data_set(impl->peers[j].data,
-					MAEMO_PORT_STREAM, true);
-			maemo_port_data_set(impl->peers[j].data,
-					MAEMO_PORT_ABSOLUTE, st->absolute);
-			pw_log_debug("join: peer %u of '%s' marked%s",
-					st->peer[i],
-					pw_properties_get(pw_impl_node_get_properties(st->node),
-							  PW_KEY_NODE_NAME) ?: "?",
-					st->absolute ? " ABSOLUTE" : " duckable");
-		}
+		if (stream_for_peer(st->impl, pid) != st)
+			continue;
+
+		if (st->absolute)
+			maemo_vol_state_abs_peer_add(&out->vstate, pid);
+		else
+			maemo_vol_state_abs_peer_remove(&out->vstate, pid);
+
+		maemo_port_data_set(out->peers[j].data, MAEMO_PORT_STREAM, true);
+		maemo_port_data_set(out->peers[j].data,
+				MAEMO_PORT_ABSOLUTE, st->absolute);
+		pw_log_debug("join: peer %u of '%s' marked%s", pid,
+				pw_properties_get(pw_impl_node_get_properties(st->node),
+						  PW_KEY_NODE_NAME) ?: "?",
+				st->absolute ? " ABSOLUTE" : " duckable");
 	}
 }
 
 /* The mixer named a mix port by peer id. Keep our own reference to it; the
  * mixer holds its own and drops it when the port goes. */
-static void peer_add(struct impl *impl, uint32_t peer_id,
+static void stream_add(struct impl *impl, struct pw_impl_node *node);
+
+/* The mixer named a mix port by peer id. Keep our own reference to it; the
+ * mixer holds its own and drops it when the port goes. */
+static void peer_add(struct output *out, uint32_t peer_id,
 		struct maemo_port_data *data)
 {
-	if (impl->out->n_peers >= PEERS) {
+	if (out->n_peers >= PEERS) {
 		pw_log_warn("peer table full (%u); a stream will not be "
-				"recognised as absolute", impl->out->n_peers);
+				"recognised as absolute", out->n_peers);
 		return;
 	}
-	impl->peers[impl->out->n_peers].peer_id = peer_id;
-	impl->peers[impl->out->n_peers].data = maemo_port_data_ref(data);
-	impl->out->n_peers++;
+	out->peers[out->n_peers].peer_id = peer_id;
+	out->peers[out->n_peers].data = maemo_port_data_ref(data);
+	out->n_peers++;
 }
 
 /* Remove every object published for this peer id.
@@ -1300,57 +1572,22 @@ static void peer_add(struct impl *impl, uint32_t peer_id,
  * different instance is the one that actually mixes. The symptom was a click
  * ducked to the rung even though the codec had gone to MAX: the flag was set,
  * just on an object nobody was reading. */
-static void peer_drop(struct impl *impl, uint32_t peer_id)
+static void peer_drop(struct output *out, uint32_t peer_id)
 {
 	unsigned int i;
 
-	for (i = 0; i < impl->out->n_peers; ) {
-		if (impl->peers[i].peer_id != peer_id) {
+	for (i = 0; i < out->n_peers; ) {
+		if (out->peers[i].peer_id != peer_id) {
 			i++;
 			continue;
 		}
-		maemo_port_data_set(impl->peers[i].data, MAEMO_PORT_ABSOLUTE, false);
-		maemo_port_data_unref(impl->peers[i].data);
-		impl->peers[i] = impl->peers[impl->out->n_peers - 1];
-		impl->out->n_peers--;
+		maemo_port_data_set(out->peers[i].data, MAEMO_PORT_ABSOLUTE, false);
+		maemo_port_data_unref(out->peers[i].data);
+		out->peers[i] = out->peers[out->n_peers - 1];
+		out->n_peers--;
 	}
 }
 
-/* A Port global appeared: this is what makes a peer id name a stream.
- *
- * The core registers a node's ports as globals long before anything links to
- * them, so in the usual order this runs first and the mixer's later
- * publication finds the id already recorded. Recording rather than matching
- * here is what keeps the two halves independent: neither has to know the
- * other's schedule, and the join happens in stream_apply().
- */
-static void stream_add_peer(struct impl *impl, struct pw_impl_node *node,
-		uint32_t peer_id)
-{
-	struct stream *st;
-
-	spa_list_for_each(st, &impl->out->streams, link) {
-		unsigned int i;
-
-		if (st->node != node)
-			continue;
-		for (i = 0; i < st->n_peer; i++)
-			if (st->peer[i] == peer_id)
-				return;
-		if (st->n_peer >= sizeof(st->peer)/sizeof(st->peer[0])) {
-			pw_log_warn("stream has more ports than expected; "
-					"a port will not be marked absolute");
-			return;
-		}
-		st->peer[st->n_peer++] = peer_id;
-		stream_apply(st);
-		pw_log_info("stream %s port peer %u%s",
-				pw_properties_get(pw_impl_node_get_properties(node),
-						  PW_KEY_NODE_NAME) ?: "?",
-				peer_id, st->absolute ? " [absolute]" : "");
-		return;
-	}
-}
 
 static void stream_info_changed(void *data, const struct pw_node_info *info)
 {
@@ -1373,23 +1610,30 @@ static void stream_info_changed(void *data, const struct pw_node_info *info)
 	}
 
 	stream_apply(st);
-	duck_publish(st->impl);
+	if (st->out != NULL)
+		duck_publish(st->out);
 }
 
 static void stream_destroy(void *data)
 {
 	struct stream *st = data;
-	struct impl *impl = st->impl;
-	unsigned int i;
 
 	spa_hook_remove(&st->listener);
 
 	/* The claim is keyed by peer id and PipeWire recycles ids, so a claim
-	 * left behind is handed to whichever stream is born with that id next. */
-	for (i = 0; i < st->n_peer; i++)
-		maemo_vol_state_abs_peer_remove(&impl->out->vstate, st->peer[i]);
+	 * left behind is handed to whichever stream is born with that id next.
+	 * The ports are still present at this moment, which is what lets the
+	 * lookup answer. */
+	if (st->out != NULL) {
+		struct output *o = st->out;
+		unsigned int j;
 
-	st->n_peer = 0;		/* the port objects belong to the peer table */
+		for (j = 0; j < o->n_peers; j++)
+			if (stream_for_peer(st->impl, o->peers[j].peer_id) == st)
+				maemo_vol_state_abs_peer_remove(&o->vstate,
+						o->peers[j].peer_id);
+	}
+
 	spa_list_remove(&st->link);
 
 	/* The word that says an absolute stream is playing is computed from the
@@ -1397,8 +1641,10 @@ static void stream_destroy(void *data)
 	 * last write sends no info change to recompute it. A word left true is a
 	 * codec the mixer is still waiting to hand back, and it waits forever.
 	 * The release is an edge, so it has to be produced here if nowhere else
-	 * will. */
-	duck_publish(impl);
+	 * will. A stream that never got a link belongs to no output and has
+	 * never been counted by one, so there is nothing to release. */
+	if (st->out != NULL)
+		duck_publish(st->out);
 	free(st);
 }
 
@@ -1410,15 +1656,6 @@ static const struct pw_impl_node_events stream_events = {
 
 static void stream_add(struct impl *impl, struct pw_impl_node *node);
 
-/* Runs on the control loop, handed over from the data loop by the mixer.
- *
- * The mixer supplies the instant and the direction only. The value is
- * resolved when the timer fires, not here: a slider move during absolute
- * playback changes the rung that the release must land on, and freezing the
- * number at decision time would restore a level the user has since moved
- * away from. */
-/* The bump/dip harness still speaks the older payload shape; adapt it to
- * the same queue so the test exercises the real path. */
 
 static void stream_add(struct impl *impl, struct pw_impl_node *node)
 {
@@ -1428,11 +1665,13 @@ static void stream_add(struct impl *impl, struct pw_impl_node *node)
 		return;
 	st->impl = impl;
 	st->node = node;
-	spa_list_append(&impl->out->streams, &st->link);
+	st->out = NULL;
+	spa_list_append(&impl->streams, &st->link);
 	pw_impl_node_add_listener(node, &st->listener, &stream_events, st);
-	/* The join is re-stated here: the mixer may have published this
-	 * stream's ports before this stream was tracked, in which case
-	 * nothing has yet pushed this stream's bits onto them. */
+	/* The mixer may have published this stream's ports before the stream
+	 * was tracked, in which case nothing has yet stated this stream's
+	 * absolute bit on them; the claim is a lookup, so restating it here
+	 * costs nothing and covers the order of arrival either way. */
 	stream_apply(st);
 	stream_info_changed(st, NULL);
 }
@@ -1449,29 +1688,70 @@ static void stream_add(struct impl *impl, struct pw_impl_node *node)
  * Being on our own loop is what makes holding a reference safe: nothing can
  * be freed underneath us mid-callback.
  */
+/* Ownership from the link, which is the rule, rather than from a property,
+ * which is a courtesy.
+ *
+ * A stream belongs to the output whose mixer it is linked to. The mixer is
+ * the one that knows, it publishes the peer id of the port that landed on
+ * it, and that peer id is one we recorded from the stream's Port globals
+ * long before anything linked. A stream the policy aimed at the mixer
+ * carries no target property at all -- the policy writes metadata, not the
+ * node's properties -- so a lookup by target answers nothing for exactly
+ * the streams the policy routed, which is most of them.
+ */
+
+
 static void port_published(void *user_data, uint32_t peer_id,
 		struct maemo_port_data *data)
 {
-	struct impl *impl = user_data;
+	struct output *out = user_data;
+	struct impl *impl = out->impl;
 	struct stream *st;
+
+	/* The mixer named a port: whoever owns it is now this output's, and
+	 * the answer comes from the graph rather than from anything remembered. */
+	st = stream_for_peer(impl, peer_id);
 
 	if (data == NULL) {
 		/* The mix port went away. The stream may still exist -- a
 		 * cached SAMPLE_PLAY stream is paused, not destroyed -- so
 		 * this is not the stream's end and must not be treated as
-		 * one; only the association is dropped. */
-		peer_drop(impl, peer_id);
+		 * one; only the association is dropped, and only if nothing
+		 * else of that stream still links here. */
+		unsigned int j;
+		bool still = false;
+
+		peer_drop(out, peer_id);
+		if (st != NULL && st->out == out) {
+			for (j = 0; j < out->n_peers; j++)
+				if (stream_for_peer(impl, out->peers[j].peer_id) == st)
+					still = true;
+			if (!still)
+				st->out = NULL;
+		}
+		duck_publish(out);
 		return;
 	}
 
-	peer_add(impl, peer_id, data);
-	pw_log_debug("mixer published peer %u (%p)", peer_id, (void *) data);
+	peer_add(out, peer_id, data);
 
-	/* State the bit now in case the Port globals arrived first, which
-	 * is the usual order: a node's ports are registered long before
-	 * anything links to them. */
-	spa_list_for_each(st, &impl->out->streams, link)
+	if (st != NULL && st->out != out) {
+		st->out = out;
+		pw_log_info("stream '%s' is linked to %s",
+				pw_properties_get(pw_impl_node_get_properties(st->node),
+						  PW_KEY_NODE_NAME) ?: "?",
+				out->mixer_name);
+	}
+
+	/* Mark the ports of every stream this output now carries: the new port
+	 * belongs to one of them, and a stream that became absolute after it
+	 * linked is stated here rather than remembered from an earlier event. */
+	if (st != NULL)
 		stream_apply(st);
+
+	/* Ownership can turn "nothing absolute on this output" into "something
+	 * absolute on this output" without any other event arriving. */
+	duck_publish(out);
 }
 
 /* ---- module lifetime ---- */
@@ -1641,6 +1921,7 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 	impl->slider_step = -1;
 
 	spa_list_init(&impl->outputs);
+	spa_list_init(&impl->streams);
 
 	cfg = pw_properties_new(NULL, NULL);
 	if (args != NULL && *args != '\0') {

@@ -113,9 +113,8 @@ mixer_node_remove_port(void *object, enum spa_direction direction, uint32_t port
 	 * full a new stream was no longer recognised as absolute, so music
 	 * played unducked and every notification bumped. */
 	if (port->vol != NULL) {
-		maemo_vol_port_cb cb = maemo_vol_port_cb_current();
-		if (cb != NULL)
-			cb(maemo_vol_port_cb_data(), port->vol->peer_id, NULL);
+		if (this->vstate != NULL && this->vstate->published != NULL)
+			this->vstate->published(this->vstate->published_data, port->vol->peer_id, NULL);
 		maemo_port_data_unref(port->vol);
 		port->vol = NULL;
 	}
@@ -336,6 +335,65 @@ int mixer_port_set_format(void *object,
 	return 0;
 }
 
+/* The module's hand-off: which output this instance feeds.
+ *
+ * The core sets a port param on the node and then repeats it on the mix port
+ * of every link on that port, so this arrives on the node instance and on
+ * every mix handle that mixes into it, at the moment the port exists and by
+ * the address the module owns, which is the whole point: nothing here is
+ * inferred from a name, and an instance nobody handed a state to stays at
+ * unity instead of borrowing somebody else's.
+ *
+ * Written on the main loop, read on the data loop. A pointer store is not
+ * torn on the architectures this runs on, and the value it points at is
+ * itself read through atomics, so there is nothing to ramp here. */
+static int
+mixer_port_set_state(struct impl *this, const struct spa_pod *param)
+{
+	struct spa_pod_object *obj = (struct spa_pod_object *) param;
+	struct spa_pod_prop *prop;
+	uint32_t tag = 0;
+	const void *ptr = NULL;
+
+	if (param == NULL || param->type != SPA_TYPE_Object ||
+	    obj->body.id != MAEMO_PARAM_STATE)
+		return -EINVAL;
+
+	SPA_POD_OBJECT_FOREACH(obj, prop) {
+		if (prop->key != MAEMO_PROP_STATE)
+			continue;
+		if (spa_pod_get_pointer(&prop->value, &tag, &ptr) < 0 ||
+		    tag != MAEMO_PTR_STATE || ptr == NULL) {
+			spa_log_error(this->log, "%p: state hand-off refused, tag 0x%x",
+					this, tag);
+			return -EINVAL;
+		}
+		this->vstate = (struct maemo_vol_state *) ptr;
+		this->vstate_last = maemo_vol_state_load(this->vstate);
+
+		/* Restate every port this instance already has. A mix port
+		 * learns its peer when the link is made and the state arrives
+		 * later, when the format is applied, so the peer ids were
+		 * learned at a moment when there was nobody to tell -- and the
+		 * module cannot mark a port absolute until it is told. Saying
+		 * them now, from here, is what closes that gap without the
+		 * module having to remember port ids across events. */
+		if (this->vstate->published != NULL) {
+			struct port *p;
+			spa_list_for_each(p, &this->port_list, link)
+				if (p->vol != NULL && p->vol->peer_id != 0)
+					this->vstate->published(
+						this->vstate->published_data,
+						p->vol->peer_id, p->vol);
+		}
+
+		spa_log_info(this->log, "%p: volume state %p handed to this port",
+				this, ptr);
+		return 1;
+	}
+	return -EINVAL;
+}
+
 int
 mixer_port_set_param(void *object,
 			 enum spa_direction direction, uint32_t port_id,
@@ -349,6 +407,9 @@ mixer_port_set_param(void *object,
 
 	if (id == SPA_PARAM_Format)
 		return mixer_port_set_format(this, direction, port_id, flags, param);
+
+	if (id == MAEMO_PARAM_STATE)
+		return mixer_port_set_state(this, param);
 
 	/* No SPA_PARAM_Props on a port: the mixer has one level, and it is
 	 * set on the node. A per-port write here would be silently ignored,

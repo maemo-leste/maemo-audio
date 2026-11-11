@@ -13,9 +13,6 @@
 /* The two pointers the module handed over. Process-wide on purpose: there is
  * one volume state and it belongs to the module, not to any one node, and the
  * factory needs them before any node exists to carry them. */
-static struct maemo_vol_state *attached_state;
-static maemo_vol_port_cb attached_cb;
-static void *attached_cb_data;
 
 static inline uint32_t f2b(float f)
 {
@@ -123,11 +120,6 @@ void maemo_vol_state_set_hold(struct maemo_vol_state *s, bool hold)
 	atomic_store_explicit(&s->hold, hold ? 1u : 0u, memory_order_release);
 }
 
-bool maemo_vol_state_hold(const struct maemo_vol_state *s)
-{
-	return atomic_load_explicit(&s->hold, memory_order_acquire) != 0;
-}
-
 void maemo_vol_state_publish(struct maemo_vol_state *s, float duck, bool abs_active)
 {
 	uint64_t old = atomic_load_explicit(&s->pub, memory_order_relaxed);
@@ -183,18 +175,6 @@ uint32_t maemo_vol_state_generation(uint64_t pub)
 
 /* ---- the codec request ---- */
 
-static struct spa_loop *arm_loop;
-static maemo_vol_codec_fn arm_fn;
-static void *arm_data;
-
-void maemo_vol_arm(struct spa_loop *control_loop,
-		maemo_vol_codec_fn fn, void *user_data)
-{
-	arm_loop = control_loop;
-	arm_fn = fn;
-	arm_data = user_data;
-}
-
 void maemo_vol_state_arm(struct maemo_vol_state *state,
 		struct spa_loop *control_loop, maemo_vol_codec_fn fn,
 		void *user_data)
@@ -228,16 +208,6 @@ MAEMO_EXPORT void maemo_vol_state_publish_timing(struct maemo_vol_state *st,
 	atomic_store_explicit(&st->timing, packed, memory_order_release);
 }
 
-MAEMO_EXPORT void maemo_vol_state_timing(const struct maemo_vol_state *st,
-		uint64_t *delay_frames, uint32_t *rate)
-{
-	uint64_t packed = atomic_load_explicit(
-			(__typeof__ (st->timing) *) &st->timing,
-			memory_order_acquire);
-
-	*delay_frames = packed >> 32;
-	*rate = (uint32_t) packed;
-}
 
 
 void maemo_vol_request_codec_at(struct maemo_vol_state *state,
@@ -245,9 +215,8 @@ void maemo_vol_request_codec_at(struct maemo_vol_state *state,
 {
 	struct maemo_vol_request r;
 	struct timespec ts;
-	struct spa_loop *loop = state && state->arm_loop ? state->arm_loop : arm_loop;
-	int (*fn)(void *, uint64_t, bool) = state && state->arm_fn ?
-		state->arm_fn : arm_fn;
+	struct spa_loop *loop = state ? state->arm_loop : NULL;
+	int (*fn)(void *, uint64_t, bool) = state ? state->arm_fn : NULL;
 
 	if (loop == NULL || fn == NULL)
 		return;
@@ -266,7 +235,7 @@ void maemo_vol_request_codec_at(struct maemo_vol_state *state,
 		(rate ? delay_frames * 1000000000ull / rate : 0);
 	r.raise = raise ? 1 : 0;
 	r.fn = fn;
-	r.data = state && state->arm_fn ? state->arm_data : arm_data;
+	r.data = state->arm_data;
 
 	/* Copied by value into the invoke queue: nothing is allocated on the
 	 * data loop and nothing has to outlive the call. */
@@ -330,88 +299,19 @@ bool maemo_port_data_test(const struct maemo_port_data *d, uint32_t flag)
 void maemo_vol_state_attach(struct maemo_vol_state *state,
 		maemo_vol_port_cb published, void *user_data)
 {
-	attached_state = state;
-	attached_cb = published;
-	attached_cb_data = user_data;
-}
-
-struct maemo_vol_state *maemo_vol_state_current(void)
-{
-	return attached_state;
-}
-
-maemo_vol_port_cb maemo_vol_port_cb_current(void)
-{
-	return attached_cb;
-}
-
-void *maemo_vol_port_cb_data(void)
-{
-	return attached_cb_data;
-}
-
-/* Which volume state belongs to which mixer node.
- *
- * One mixer per output means one state per output, and the node is the only
- * thing the spa factory can see, so the module registers each state under the
- * name of the mixer it belongs to and the factory asks for it by that name.
- *
- * An unknown key, and no key at all, answer the attached state. That is not a
- * fallback out of laziness, the core instantiates this factory for its own
- * per-port mix handles with no creation dict entries of ours, and those must
- * keep following the state the module attached exactly as they did before
- * there was more than one.
- */
-#define MAEMO_VOL_STATE_MAX 8
-
-struct vol_state_slot {
-	char key[128];
-	struct maemo_vol_state *state;
-};
-
-static struct vol_state_slot vol_states[MAEMO_VOL_STATE_MAX];
-
-MAEMO_EXPORT void
-maemo_vol_state_register(const char *key, struct maemo_vol_state *s)
-{
-	uint32_t i;
-
-	if (key == NULL || s == NULL)
+	if (state == NULL)
 		return;
-
-	for (i = 0; i < MAEMO_VOL_STATE_MAX; i++) {
-		if (vol_states[i].state == NULL) {
-			snprintf(vol_states[i].key, sizeof(vol_states[i].key), "%s", key);
-			vol_states[i].state = s;
-			return;
-		}
-	}
+	state->published = published;
+	state->published_data = user_data;
 }
 
-MAEMO_EXPORT void
-maemo_vol_state_unregister(struct maemo_vol_state *s)
-{
-	uint32_t i;
+/* There is no registry of states to look up.
+ *
+ * A mixer instance used to find its state by a name the module had put in the
+ * node's properties, and an instance the core created for a port of a node we
+ * do not own had no such name, so it fell back to the last state attached and
+ * applied one output's level to another output's streams. The state is handed
+ * over by pointer instead, on a port of the node that owns the mixer; see
+ * MAEMO_PARAM_STATE in maemo-vol-state.h.
+ */
 
-	for (i = 0; i < MAEMO_VOL_STATE_MAX; i++) {
-		if (vol_states[i].state == s) {
-			vol_states[i].state = NULL;
-			vol_states[i].key[0] = '\0';
-		}
-	}
-}
-
-MAEMO_EXPORT struct maemo_vol_state *
-maemo_vol_state_lookup(const char *key)
-{
-	uint32_t i;
-
-	if (key == NULL)
-		return attached_state;
-
-	for (i = 0; i < MAEMO_VOL_STATE_MAX; i++) {
-		if (vol_states[i].state != NULL && spa_streq(vol_states[i].key, key))
-			return vol_states[i].state;
-	}
-	return attached_state;
-}

@@ -24,6 +24,7 @@
 #include <pipewire/loop.h>
 #include <pipewire/thread.h>
 #include <pipewire/impl-factory.h>
+#include <pipewire/impl-link.h>
 #include <pipewire/extensions/metadata.h>
 #include <spa/support/loop.h>
 #include <spa/support/thread.h>
@@ -31,6 +32,7 @@
 #include <spa/utils/string.h>
 #include <spa/param/props.h>
 #include <spa/param/route.h>
+#include <spa/param/latency.h>
 #include <spa/param/param.h>
 #include <spa/utils/result.h>
 #include <spa/pod/builder.h>
@@ -328,7 +330,10 @@ struct sink_ref {
 	/* Our mixer node and the output sink it is linked to, remembered by
 	 * name because both are recreated under us.
  */
-	/* Our own sink. Created once, lives as long as the module. */
+	/* Our own mixer node for this output. There is one per output, not one
+	 * per module: a card that is connected has a sink of its own whether
+	 * or not it is the one being heard on, and its level, its duck and its
+	 * hold belong to it and not to whichever card the policy chose last. */
 	struct pw_impl_node *mixer;
 
 	uint32_t bound_id;
@@ -346,28 +351,54 @@ struct sink_ref {
 	 * apart from a real output. */
 	char mixer_name[128];
 
-	struct spa_hook hook;	/* the sink's declared distance */
-	struct pw_impl_node *node;	/* the node that hook is linked into */
 	bool hold;
 
 	/* The output sink advertises a hardware gain stage that can be timed
 	 * against the audio (x-maemo.volume.sync). Absent means it does not,
 	 * which is PulseAudio's default for PA_SINK_SYNC_VOLUME too. */
-	bool sync;			/* node.always-process as published */
+	bool sync;
+
+	/* The distance the sink declares for its own hardware, in nanoseconds.
+	 *
+	 * It belongs to the instant an edge is armed and it moves with the
+	 * transport, the codec and the headset's buffer, so it used to be read
+	 * right there. That is not allowed on a Bluetooth sink: the node is a
+	 * client node and asking it for a param is a synchronous trip to
+	 * another process, which no realtime thread may do and some
+	 * implementations refuse outright. So it is refreshed on the control
+	 * loop at the moments the graph renegotiates, and the deadline
+	 * arithmetic only ever reads the number. */
+	int64_t declared_lat_ns;
+
+	/* The trim each edge gets, in nanoseconds, for this device's own
+	 * buffer and control path. Read per node like the ladder, because a
+	 * global value is only ever the least common denominator of whatever
+	 * cards happen to be connected, and a headset that needs no trim used
+	 * to take the wired codec's trim away with it when it went away. */
+	/* Set while a codec edge is still owed to this output: an absolute
+	 * stream has gone away and the release has not yet been queued. The
+	 * graph must keep giving the mixer a cycle until it is, because the
+	 * release is armed from a cycle and a suspended node gets none --
+	 * which is a codec left at maximum with nobody left to lower it. */
+	bool owe_release;
+
+	int64_t raise_margin_ns;
+	int64_t lower_margin_ns;
 };
 
 struct output {
 	struct spa_list link;		/* on impl->outputs */
+
+	/* Hand-off listeners on this output's mixer ports. One per input port,
+	 * so a mixer created later for a link on that port is still given the
+	 * state; see maemo_route_handoff_state(). */
+	struct spa_list port_watches;
 	char mixer_name[200];		/* the node this output gets when it is
 					 * adopted, <prefix>.<card> */
 	struct impl *impl;		/* back pointer, module-wide config lives there */
 	/* Published to the mixer: the duck amplitude and whether any
 	 * absolute stream is running. See mixer/maemo-vol-state.h. */
 	struct maemo_vol_state vstate;
-
-	/* What we know about each stream. Main loop only -- the mixer never
-	 * reads this list, it reads the per-port word we write into it. */
-	struct spa_list streams;
 
 	unsigned int n_peers;
 
@@ -396,6 +427,21 @@ struct output {
 	bool level_known;
 
 	unsigned n_running;		/* streams currently in the running state */
+
+	/* The mix ports this output's mixer has told us about, keyed by the
+	 * peer id it named them with. The id is the global id of a port of the
+	 * stream, so whose port it is comes from the object graph on request
+	 * and nothing has to be remembered here beyond the port object the id
+	 * names.
+	 *
+	 * Per output rather than per module, because the port belongs to one
+	 * output's mixer: marking a Bluetooth port because a stream on the
+	 * built-in card went absolute is a click that ducks the wrong device. */
+#define PEERS 64
+	struct {
+		uint32_t peer_id;
+		struct maemo_port_data *data;
+	} peers[PEERS];
 };
 
 
@@ -405,6 +451,15 @@ struct impl {
 	struct spa_hook ctx_hook;
 
 	struct pw_context *ctx;
+
+	/* Every stream the module tracks, main loop only -- the mixer never
+	 * reads this list, it reads the per-port word we write into it.
+	 *
+	 * One list for the module rather than one per output, and each stream
+	 * carries the output its link landed on: a stream that has not linked
+	 * has no output to live on yet, and a per-output list would have had
+	 * nowhere to put it. */
+	struct spa_list streams;
 
 	/* The codec requests the mixer armed, as a queue of {value,
 	 * deadline} drained by a timer armed for the head. A single slot
@@ -430,17 +485,6 @@ struct impl {
 	 * nothing falls back to them instead of to zero: "no per-device value"
 	 * and "no margin" are different statements. */
 	int64_t raise_margin_default, lower_margin_default;
-
-	/* The mix ports the mixer has told us about, keyed by the peer id it
-	 * named them with. This is the other half of the join: a Port global
-	 * arriving in on_global_added tells us which stream a peer id
-	 * belongs to, and this tells us the port object that id names.
-	 * Neither half is enough alone, and neither needs a private header. */
-#define PEERS 64
-	struct {
-		uint32_t peer_id;
-		struct maemo_port_data *data;
-	} peers[PEERS];
 
 	char *default_tuning;
 
@@ -565,7 +609,8 @@ void hw_timer_cb(void *data, uint64_t expirations);
 int write_route_volume(struct output *out, float amp, bool save);
 void apply_tuning(struct output *out, const char *csv);
 bool dev_usable(struct output *out);
-void hold_update(struct impl *impl);
+void hold_update(struct output *out);
+void hold_update_async(struct output *out);
 
 /* ---- the level ---- */
 
@@ -604,7 +649,12 @@ extern const struct pw_impl_device_events dev_events;
 extern const struct pw_impl_device_events dev_info_events;
 void publish_sink_props(struct output *out);
 void read_sync_flag(struct output *out);
+int read_declared_latency(struct output *out, int64_t *ns);
+void latency_refresh(struct output *out);
+
 int create_virtual_sink(struct output *out, const char *name);
+void maemo_route_handoff_state(struct output *out);
+void maemo_route_port_watches_clear(struct output *out);
 
 /* The name a mixer for this device should carry: the card name with its
  * api prefix gone, `alsa_card.platform-soundcard` becomes
