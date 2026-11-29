@@ -543,11 +543,31 @@ int mixer_node_process(void *object)
 				}
 
 
-				/* Which way to go: samples in this cycle mean up no
-				 * matter what the word says, because the word can
-				 * be a cycle behind the audio it describes. */
-				this->abs_armed = abs_data || abs_now;
-				maemo_vol_request_codec_at(this->vstate, abs_now, off, rate, base);			}
+				/* The latch follows the samples and nothing else.
+				 *
+				 * Samples in this cycle mean up no matter what the
+				 * word says, because the word can be a cycle behind
+				 * the audio it describes. The other half matters as
+				 * much: the word must not set the latch on its own.
+				 * The module clears the absolute bit from the control
+				 * loop, so a cycle can arrive with the bit still set
+				 * after the release has already been armed, and a
+				 * latch re-set by that stale bit makes the next click
+				 * find the codec "already up" and arm nothing at all.
+				 * Measured on the phone: three clicks raised and
+				 * lowered correctly, the fourth armed two releases and
+				 * the queue refused them as restating a codec already
+				 * at the bottom, and that click was inaudible. */
+				this->abs_armed = abs_data;
+				/* The direction comes from the samples too, not
+				 * only the trigger. Taking it from the word alone
+				 * meant a cycle with absolute samples and the word
+				 * already cleared armed a *release*, which is what
+				 * the phone showed as an inaudible click: two
+				 * releases and no raise, the codec left at the
+				 * bottom while the click played through it. */
+				maemo_vol_request_codec_at(this->vstate,
+						abs_data || abs_now, off, rate, base);			}
 		}
 	}
 
