@@ -29,39 +29,3 @@ used to show up within four, so twenty is the number I would trust.
 
 Fast clicks while the stack is still coming up. This is the case the
 per-state arm was partly written for and it has not been run since.
-
-## Does the published word need the absolute bit at all
-
-Two sources claim "an absolute stream is playing", the `abs_active` bit in
-the published word, computed by the module from the running flags of streams
-marked absolute, and the mixer's own `abs_data`, which says absolute samples
-were in this cycle. The gate currently treats the samples as the trigger for
-the raise and the word as the trigger for the release.
-
-The comment at the gate justifies the samples by saying a raise armed a cycle
-late would arrive after the click, and that is false, the ALSA buffer and the
-DMA period put the graph a buffer-depth ahead of the speaker, which is what
-the `behind` and `clock.delay` arithmetic exists to express, so a cycle of
-slack is absorbed by design. The narrower and defensible reason is that the
-word's arrival is bounded by nothing, it travels through the control loop, a
-metadata write and a node info event, while the samples arrive in the cycle
-they describe.
-
-Worth checking, once the Bluetooth arming is understood: whether the word
-still needs the absolute bit, or whether the release can be driven from the
-same per-output fact that already knows the window is open, leaving the word
-carrying only the gain and the generation. If the bit goes, `abs_peers` and
-the running-count in `duck_publish()` should be re-examined with it rather
-than left behind.
-
-**Answered on the phone, and the bit stays.** Driving the duck from the
-mixer's own latch instead was tried and reverted: the mix handles carrying
-the music never saw the latch open, the click's own ports were marked and
-the raise was armed, yet no music port changed gain during the window. The
-instances that would need the mixer's fact are not the instances receiving
-it. Two things did come of it, the release edge still needs the word because
-"the samples stopped" is not "the stretch ended", a burst of clicks has
-silent cycles between them, and the direction of an armed edge must come
-from the samples as much as the trigger does, because a cycle carrying
-absolute samples with the bit already cleared armed a release and left the
-codec at the bottom while the click played through it.

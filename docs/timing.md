@@ -544,6 +544,20 @@ through the plugin, not a second stage.
 
 ---
 
+- **Resolved: an occasional click was inaudible, and the codec never rose
+  for it.** The arming trigger came from the samples in the cycle while the
+  direction came from the published word, so a cycle carrying absolute
+  samples with the absolute bit already cleared armed a *release*, and the
+  same word arriving a cycle late in the other direction could set the latch
+  through `abs_armed = abs_data || abs_now`, so the next click found the
+  codec "already up" and armed nothing. Both halves now follow the samples:
+  samples mean up, and samples alone set the latch, while the word keeps its
+  job of saying when a stretch has ended, which it must keep because "the
+  samples stopped" is not "the stretch ended", a burst of clicks has silent
+  cycles between them. Traced on the phone with one line per armed edge, so
+  nothing about the timing moved: 193 raises, 193 releases, no unpaired
+  release, clicks alone and clicks over music.
+
 ## 8. State when this was written
 
 Branch `pure-mixer`. The queue is Nokia's push semantics transcribed
