@@ -397,10 +397,10 @@ void bind_announced_control(struct output *out)
  * carry the step itself and never meet a float. */
 void bind_abs_ceiling(struct output *out, bool sub)
 {
-	bool changed = sub != out->boost.sub;
+	bool changed = sub != vol_loadb(&out->boost.sub);
 	float raise_amp = -1.0f;
 
-	out->boost.sub = sub;
+	vol_storeb(&out->boost.sub, sub);
 	out->boost.duck = -1.0f;
 	out->boost.restore_step = -1;
 
@@ -773,8 +773,9 @@ void rt_timer_cb(struct spa_source *source)
 	 * lands later than its margin, or a raise that lands earlier than
 	 * its margin, has exposed the music for the difference. */
 	{
-		int64_t margin = out->codec.raise ? out->sink.raise_margin_ns
-					       : out->sink.lower_margin_ns;
+		int64_t margin = vol_loadb(&out->codec.raise)
+			? vol_loadi64(&out->sink.raise_margin_ns)
+			: vol_loadi64(&out->sink.lower_margin_ns);
 		int64_t exposed = out->codec.raise
 			? ((int64_t) out->codec.deadline - (int64_t) now) - margin
 			: ((int64_t) now - (int64_t) out->codec.deadline) - margin;
@@ -934,7 +935,7 @@ int codec_request(void *user_data, uint64_t deadline_ns, bool raise)
 	 * control held before the raise, so read it here, at the opening
 	 * edge only -- an overlapping window finds the control already at
 	 * the raise level, and remembering that would strand it there. */
-	if (raise && out->boost.sub && out->boost.restore_step < 0) {
+	if (raise && vol_loadb(&out->boost.sub) && out->boost.restore_step < 0) {
 		long step;
 		if (rt_ctl_read(out, &step))
 			out->boost.restore_step = step;
@@ -947,7 +948,7 @@ int codec_request(void *user_data, uint64_t deadline_ns, bool raise)
 	 * either direction, and nothing from the ladder, which describes
 	 * another control entirely. */
 	long sub_step = -1;
-	if (out->boost.sub) {
+	if (vol_loadb(&out->boost.sub)) {
 		sub_step = raise ? out->boost.step : out->boost.restore_step;
 		if (sub_step < 0) {
 			/* Nothing was read at the opening edge, so no level
@@ -1004,9 +1005,10 @@ int codec_request(void *user_data, uint64_t deadline_ns, bool raise)
 	 * against the intention -- noted rather than changed, because the
 	 * margin also serves the spacing rule below and the two are entangled
 	 * more deeply than looks obvious. */
-	margin = raise ? out->sink.raise_margin_ns : out->sink.lower_margin_ns;
+	margin = raise ? vol_loadi64(&out->sink.raise_margin_ns)
+		       : vol_loadi64(&out->sink.lower_margin_ns);
 
-	if (!out->sink.sync) {
+	if (!vol_loadb(&out->sink.sync)) {
 		/* A sink whose hardware cannot be timed still has both edges to
 		 * meet, it just has no graph clock to aim them at.
 		 *
@@ -1161,7 +1163,7 @@ int codec_request(void *user_data, uint64_t deadline_ns, bool raise)
 				deadline_ns > now ? (double) (deadline_ns - now) / 1e6
 						  : 0.0, out->codec.hwq_len,
 				(double) margin / 1e6,
-				out->sink.sync, (double) vol_loadf(&out->codec.amp),
+				vol_loadb(&out->sink.sync), (double) vol_loadf(&out->codec.amp),
 				asked_ns > now ? (double) (asked_ns - now) / 1e6 : 0.0,
 				(double) ((int64_t) deadline_ns - (int64_t) asked_ns) / 1e6,
 				behind, (unsigned int) qlen_before);
@@ -1171,7 +1173,7 @@ int codec_request(void *user_data, uint64_t deadline_ns, bool raise)
 	 * meet it, the codec timer writes it on its own loop. Until this point
 	 * the hold was what kept a cycle coming. The flag itself is the main
 	 * loop's to clear -- it is the thread that sets it. */
-	if (!raise && out->sink.owe_release)
+	if (!raise && vol_loadb(&out->sink.owe_release))
 		hold_update_async(out, true);
 
 	hwq_arm(out);
@@ -1262,7 +1264,7 @@ void hw_timer_cb(void *data, uint64_t expirations)
 	 * On a substituted port the mirror is worse than pointless: a route
 	 * param always lands on the control the route declares, which is the
 	 * one the substitution exists to keep still. */
-	if (!out->boost.sub) {
+	if (!vol_loadb(&out->boost.sub)) {
 		struct route_mirror m = { out->id, value };
 		spa_loop_invoke(pw_context_get_main_loop(out->impl->ctx)->loop,
 				route_write_cb, 0, &m, sizeof(m), false, out->impl);

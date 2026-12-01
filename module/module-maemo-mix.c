@@ -569,7 +569,7 @@ static int hold_update_invoke(struct spa_loop *loop, bool async, uint32_t seq,
 		return 0;
 
 	if (r->clear_owed)
-		out->sink.owe_release = false;
+		vol_storeb(&out->sink.owe_release, false);
 	hold_update(out);
 	return 0;
 }
@@ -611,7 +611,7 @@ void hold_update_async(struct output *out, bool clear_owed)
 
 void hold_update(struct output *out)
 {
-	bool hold = out->n_running > 0 || out->sink.owe_release;
+	bool hold = out->n_running > 0 || vol_loadb(&out->sink.owe_release);
 	mixer_hold_property(out, hold);
 }
 
@@ -781,8 +781,8 @@ void read_sync_flag(struct output *out)
 	if (v != NULL)
 		sync = (strcmp(v, "true") == 0 || strcmp(v, "1") == 0);
 
-	if (sync != out->sink.sync) {
-		out->sink.sync = sync;
+	if (sync != vol_loadb(&out->sink.sync)) {
+		vol_storeb(&out->sink.sync, sync);
 		pw_log_info("sink '%s' %s a synchronisable hardware stage; codec writes %s",
 				out->sink.name, sync ? "advertises" : "does not advertise",
 				sync ? "are queued and aimed" : "are not aimed");
@@ -794,16 +794,16 @@ void read_sync_flag(struct output *out)
 	 * might be connected. Declared per node the way the ladder is, and
 	 * falling back to the module arguments when the node says nothing. */
 	v = pw_properties_get(p, "x-maemo.volume.raise-margin-usec");
-	out->sink.raise_margin_ns = v != NULL ? strtoll(v, NULL, 10) * 1000
-					 : impl->raise_margin_default;
+	vol_storei64(&out->sink.raise_margin_ns, v != NULL ? strtoll(v, NULL, 10) * 1000
+						 : impl->raise_margin_default);
 	v = pw_properties_get(p, "x-maemo.volume.lower-margin-usec");
-	out->sink.lower_margin_ns = v != NULL ? strtoll(v, NULL, 10) * 1000
-					 : impl->lower_margin_default;
+	vol_storei64(&out->sink.lower_margin_ns, v != NULL ? strtoll(v, NULL, 10) * 1000
+						 : impl->lower_margin_default);
 
 	pw_log_info("sink '%s' margins: raise %lld us, lower %lld us%s",
 			out->sink.name,
-			(long long) (out->sink.raise_margin_ns / 1000),
-			(long long) (out->sink.lower_margin_ns / 1000),
+			(long long) (vol_loadi64(&out->sink.raise_margin_ns) / 1000),
+			(long long) (vol_loadi64(&out->sink.lower_margin_ns) / 1000),
 			(pw_properties_get(p, "x-maemo.volume.raise-margin-usec") ||
 			 pw_properties_get(p, "x-maemo.volume.lower-margin-usec"))
 			? "" : " (module default)");
@@ -1208,8 +1208,8 @@ static void output_new(struct impl *impl, struct pw_impl_device *dev)
 		return;
 	}
 
-	o->sink.raise_margin_ns = impl->raise_margin_default;
-	o->sink.lower_margin_ns = impl->lower_margin_default;
+	vol_storei64(&o->sink.raise_margin_ns, impl->raise_margin_default);
+	vol_storei64(&o->sink.lower_margin_ns, impl->lower_margin_default);
 	maemo_vol_state_init(&o->vstate);
 
 	maemo_card_name(dev, card, sizeof(card));
@@ -1416,7 +1416,12 @@ static void on_global_removed(void *data, struct pw_global *global)
 	 * to a freed block. The global's own properties live until the global is
 	 * freed, after this callback, and the object is only ever compared here,
 	 * never dereferenced: comparing a stale pointer is meaningless at worst,
-	 * reading through it is the use-after-free. */
+	 * reading through it is the use-after-free. A freed address could in
+	 * principle be reused for another node before this runs and match the
+	 * wrong output; it does not happen, because the callback is inside the
+	 * same global destruction and nothing has taken that block yet, and the
+	 * action -- drop the pointer to the node that was here -- is the right
+	 * one whatever now occupies the address. */
 	node = pw_global_get_object(global);
 	p = pw_global_get_properties(global);
 	if (p == NULL)
@@ -1595,7 +1600,7 @@ static void duck_publish(struct output *out)
 		 * its way back and the graph owes the mixer a cycle to arm it
 		 * in. Cleared when the release is queued. */
 		if (active)
-			out->sink.owe_release = true;
+			vol_storeb(&out->sink.owe_release, true);
 		hold_update(out);
 	}
 
@@ -1631,7 +1636,7 @@ static void duck_publish(struct output *out)
 		 * record of what to put back, so the opening edge leaves it
 		 * alone; on the ordinary path the remembered level is the
 		 * amplitude above and this step belongs to nothing. */
-		if (!out->boost.sub)
+		if (!vol_loadb(&out->boost.sub))
 			out->boost.restore_step = -1;
 	}
 	if (!active && was_active) {
@@ -1643,7 +1648,7 @@ static void duck_publish(struct output *out)
 	if (!active) {
 		vol_storef(&out->boost.restore, -1.0f);
 		vol_storeb(&out->boost.slider_during, false);
-		if (!out->boost.sub)
+		if (!vol_loadb(&out->boost.sub))
 			out->boost.restore_step = -1;
 	}
 
@@ -1656,7 +1661,7 @@ static void duck_publish(struct output *out)
 	apply_silence(out);
 	{
 		float duck = 1.0f;
-		if (active && out->boost.sub)
+		if (active && vol_loadb(&out->boost.sub))
 			/* Resolved at bind from the two steps; -1 means the
 			 * stage could not be read, and guessing a ratio is
 			 * worse than not ducking at all. */
@@ -2056,11 +2061,14 @@ static void on_module_destroy(void *data)
 		/* The port watches go first: the mixer's input ports carry watches
 		 * that reach back into this output, and a port configured after the
 		 * module is gone would hand the mixer a freed state and refresh
-		 * latency through a freed context. The device hooks are removed by
-		 * output_stop(), and output_free() unlinks the shell itself. */
+		 * latency through a freed context. output_free() stops the output
+		 * itself -- thread, loop, timer, ALSA handle, device hooks -- and
+		 * unlinks the shell; calling output_stop() here as well would run
+		 * spa_hook_remove() over the device hooks twice, which is not
+		 * idempotent and only survives because nothing touches the lists
+		 * in between. */
 		maemo_route_port_watches_clear(o);
 		mixer_hold_property(o, false);
-		output_stop(o);
 		output_free(o);
 	}
 

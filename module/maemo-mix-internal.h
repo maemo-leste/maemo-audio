@@ -71,6 +71,15 @@ static inline bool vol_loadb(const bool *p)
 static inline void vol_storeb(bool *p, bool v)
 { __atomic_store(p, &v, __ATOMIC_RELAXED); }
 
+/* The 64-bit pair matters on a 32-bit target: a plain int64_t load is not
+ * one instruction there, so a margin read on the codec thread can see the
+ * low half of one value and the high half of another. The margins are the
+ * only 64-bit thing that crosses this boundary today. */
+static inline int64_t vol_loadi64(const int64_t *p)
+{ int64_t v; __atomic_load(p, &v, __ATOMIC_RELAXED); return v; }
+static inline void vol_storei64(int64_t *p, int64_t v)
+{ __atomic_store(p, &v, __ATOMIC_RELAXED); }
+
 /* The target the applet writes, on the metadata object it binds. */
 #define APP_TARGET_KEY		"x-maemo.volume.target"
 

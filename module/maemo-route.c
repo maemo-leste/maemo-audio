@@ -477,7 +477,7 @@ void reread_target(struct output *out)
 	 * control was bound, and the slider does not belong to that stage at
 	 * all: the move goes straight to the route, which is the control the
 	 * user is actually talking to. */
-	if (vol_loadb(&out->boost.active) && !out->boost.sub) {
+	if (vol_loadb(&out->boost.active) && !vol_loadb(&out->boost.sub)) {
 		/* At the silence rung the ducked streams are silent, not
 		 * merely at the bottom of the ladder: the notification keeps
 		 * playing at MAX and everything else goes to zero. */
