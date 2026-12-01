@@ -946,7 +946,7 @@ static void output_stop(struct output *o)
 	maemo_vol_state_attach(&o->vstate, NULL, NULL);
 
 	if (o->codec.thr) {
-		o->codec.running = false;
+		vol_storeb(&o->codec.running, false);
 		spa_loop_invoke(o->codec.loop, rt_wake_cb, 0, NULL, 0, false, o);
 		spa_thread_utils_join(o->codec.tu, o->codec.thr, NULL);
 		o->codec.thr = NULL;
@@ -1140,6 +1140,10 @@ static void ensure_mixer_node(struct output *o)
 	{
 		struct pw_loop *ml = pw_context_get_main_loop(impl->ctx);
 		maemo_vol_state_arm(&o->vstate, ml->loop, codec_request, o);
+		/* The arm says who owns the queue and the flag has to agree: the
+		 * main loop owns it from here until the codec thread and its timer
+		 * are both up, which codec_thread_start() below settles. */
+		vol_storeb_rel(&o->codec.owner_main, true);
 	}
 
 	/* The timer that meets a codec deadline belongs to the output whose
@@ -1208,7 +1212,7 @@ static void output_new(struct impl *impl, struct pw_impl_device *dev)
 	o->boost.slider_during = false;
 	o->route.written = -1.0f;
 	o->route.channels = impl->default_channels;
-	o->codec.written = -1.0f;		/* never written; see the field */
+	vol_storef(&o->codec.written, -1.0f);	/* never written; see the field */
 
 	o->ladder_cache = maemo_ladder_cache_new();
 	if (o->ladder_cache == NULL) {

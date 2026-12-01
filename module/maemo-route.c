@@ -823,7 +823,7 @@ int on_route_property(void *data, uint32_t subject,
 	 * MAX with nothing pending, which is the worst possible outcome of a
 	 * headset appearing mid-notification. reread_target() below re-establishes
 	 * it if the device is reachable and no absolute stream is running. */
-	impl->out->codec.written = -1.0f;
+	vol_storef(&impl->out->codec.written, -1.0f);
 
 	/* A new route can bring a new ladder with it, and the user's target
 	 * means a different rung on a different curve, so re-apply it now

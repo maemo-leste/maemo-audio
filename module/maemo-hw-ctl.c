@@ -25,6 +25,7 @@ struct rt_cmd {
  * timing ever needs measuring again. */
 struct rt_done {
 	uint32_t out_id;
+	uint32_t queue_empty;
 	uint64_t now_ns;
 	long step;
 	float amp;
@@ -37,6 +38,12 @@ struct route_mirror {
 	uint32_t out_id;
 	float amp;
 };
+
+/* Defined below with the other hand-overs; the realtime expiry needs it too,
+ * because a device with no control element is written through its route and
+ * that is main-loop work whoever met the deadline. */
+static int route_write_cb(struct spa_loop *loop, bool async, uint32_t seq,
+		const void *data, size_t size, void *user_data);
 uint64_t now_ns(void)
 {
 	struct timespec ts;
@@ -181,31 +188,123 @@ int rt_ctl_quiesce_cb(struct spa_loop *loop, bool async, uint32_t seq,
 
 	(void) loop; (void) async; (void) seq; (void) data; (void) size;
 	out->codec.ctl.ok = false;
+	out->codec.ctl.quiesced = true;
 	return 0;
 }
 int rt_ctl_publish_cb(struct spa_loop *loop, bool async, uint32_t seq,
 		const void *data, size_t size, void *user_data)
 {
 	struct output *out = user_data;
+	const uint32_t *usable = data;
 
-	(void) loop; (void) async; (void) seq; (void) data; (void) size;
-	out->codec.ctl.ok = true;
+	(void) loop; (void) async; (void) seq;
+	if (size != sizeof(*usable))
+		return -EINVAL;
+	/* Published by the realtime loop, never written there by anyone else,
+	 * so the thread that reads it is the one that flips it. The payload says
+	 * whether the open worked: an entry that was held through the swap has to
+	 * know at expiry whether there is a control to write or only the route
+	 * left to fall back on. */
+	out->codec.ctl.ok = *usable != 0;
+	out->codec.ctl.quiesced = false;
+	/* Whatever was held through the swap is due now, and the expiry does not
+	 * re-arm while quiesced, so this is what releases it. If the open failed
+	 * the expiry takes the route fallback instead: the entry is written
+	 * either way, and nothing is swallowed by the swap. */
+	if (out->codec.hwq_len > 0)
+		hwq_arm(out);
 	return 0;
 }
 /* Returns what the open did, because the caller may need to decide about
  * the element that was just handed over. `rt_ctl.ok` cannot answer that:
  * it is cleared here and published by the realtime loop, so on this thread
  * it reads false for a moment after even a successful open. */
+/* Take the deadline away from the codec timer. Used when the queue changes
+ * hands: an entry held through a control swap can still be armed on the codec
+ * timerfd, and a timerfd left armed fires on the codec loop after the main loop
+ * has taken the queue over -- two callbacks writing and retiring the same entry,
+ * which is the state the ownership exists to prevent. A zero value disarms a
+ * one-shot timer, and if it already fired there is nothing to disarm, so this is
+ * harmless in that case. Clearing `pending` is the other half: a wake already in
+ * hand when the handover took the codec lock reads the fd, finds nothing pending
+ * and leaves the queue alone. */
+static void rt_timer_disarm(struct output *out)
+{
+	struct itimerspec its = { { 0, 0 }, { 0, 0 } };
+
+	if (!out->codec.timer_added)
+		return;
+
+	if (timerfd_settime(out->codec.timer.fd, TFD_TIMER_ABSTIME, &its, NULL) < 0)
+		pw_log_warn("rt control: could not disarm the codec timer: %s",
+				strerror(errno));
+	out->codec.pending = false;
+}
+
+/* Hand the queue to the main loop. Used on the failure where the codec loop
+ * stops taking invokes: the entry held through a control swap has already
+ * consumed its timerfd and the callback that would re-arm it is the one that
+ * just failed, so without this a release sits queued with nothing timing it.
+ * The request arm moves with the ownership, or the codec thread would go on
+ * appending to a queue the main loop drains.
+ *
+ * A caller with a codec loop must hold its lock here: this writes owner-only
+ * queue fields, and the codec thread must not be inside codec_request() or
+ * rt_timer_cb() while it does. */
+static void owner_to_main_loop(struct output *out)
+{
+	struct impl *impl = out->impl;
+
+	if (!vol_loadb_acq(&out->codec.owner_main)) {
+		vol_storeb_rel(&out->codec.owner_main, true);
+		maemo_vol_state_arm(&out->vstate,
+				pw_context_get_main_loop(impl->ctx)->loop, codec_request, out);
+	}
+
+	/* Disarmed before the main timer is armed rather than after, so there is
+	 * no instant in which both loops have a timer out for the same entry. */
+	rt_timer_disarm(out);
+
+	/* Armed whether or not the ownership moved here. A held entry has
+	 * consumed its timerfd whoever owns the queue, and on an output that was
+	 * already main-owned this is the only call that puts it back under a
+	 * timer -- returning early when the flag was already set stranded the
+	 * entry exactly as the failure it exists to fix did. hwq_arm() does
+	 * nothing when the queue is empty. */
+	hwq_arm(out);
+}
+
 int rt_ctl_rebind(struct output *out, const char *card, const char *elem)
 {
 	bool want = card != NULL && elem != NULL && card[0] != '\0' && elem[0] != '\0';
 	int res = -ENOENT;
+	uint32_t usable;
 
-	if (out->codec.loop != NULL)
-		spa_loop_invoke(out->codec.loop, rt_ctl_quiesce_cb, 0, NULL, 0,
-				false, out);
-	else
+	/* Wait for the quiesce. There used to be no choice about not waiting:
+	 * the codec thread blocked back here, so a blocking quiesce was one edge
+	 * short of a deadlock. It does not any more -- every codec-thread request
+	 * toward the main loop is deferred now -- and the wait is bounded by one
+	 * iteration of that loop, a timerfd read and one control write, while
+	 * this function already does milliseconds of blocking work right here.
+	 * Waiting is what makes the close below safe: after this returns, no
+	 * write is in flight through the handle being closed. */
+	if (out->codec.loop != NULL) {
+		if (spa_loop_invoke(out->codec.loop, rt_ctl_quiesce_cb, 0, NULL, 0,
+				true, out) < 0) {
+			/* Nothing was quiesced, so a write may well be in flight
+			 * through the handle, and closing it is the use-after-free the
+			 * quiesce exists to prevent. Refuse the rebind instead and leave
+			 * the control as it is: the announcement that brought this will
+			 * come again when the device settles, and a control that is
+			 * still the old one is merely stale. */
+			pw_log_error("rt control: could not quiesce '%s'; keeping the control it has",
+					out->mixer_name);
+			return -EIO;
+		}
+	} else {
 		out->codec.ctl.ok = false;
+		out->codec.ctl.quiesced = true;
+	}
 
 	rt_ctl_close(out);
 
@@ -218,12 +317,70 @@ int rt_ctl_rebind(struct output *out, const char *card, const char *elem)
 				"absolute levels have no register to reach");
 	}
 
-	if (out->codec.ctl.ok && out->codec.loop != NULL) {
-		/* Published by the realtime loop, never written here, so the
-		 * thread that reads it is the one that flips it. */
-		out->codec.ctl.ok = false;
-		spa_loop_invoke(out->codec.loop, rt_ctl_publish_cb, 0, NULL, 0,
-				false, out);
+	usable = out->codec.ctl.ok ? 1u : 0u;
+	out->codec.ctl.ok = false;
+	/* Published even when the open failed: the flag has to come down either
+	 * way, or an entry held through the swap re-arms forever against a
+	 * control that is never coming back. */
+	if (out->codec.loop != NULL) {
+		int tries = 3;
+		int r = -EIO;
+
+		/* Published even when the open failed: the flag has to come down
+		 * either way, or an entry held through the swap re-arms forever
+		 * against a control that is never coming back.
+		 *
+		 * Retried a few times first, because the usual reason an invoke
+		 * fails is a full queue, and a full queue drains as the loop
+		 * iterates. A retry that succeeds is a clean handover with one
+		 * owner; a demotion is not, so it is the last resort. The pause is
+		 * bounded and small: this call already blocks for the milliseconds
+		 * it takes to open a mixer and load its elements. */
+		while (tries-- > 0) {
+			r = spa_loop_invoke(out->codec.loop, rt_ctl_publish_cb, 0, &usable,
+					sizeof(usable), true, out);
+			if (r >= 0)
+				break;
+			usleep(2000);
+		}
+
+		if (r < 0) {
+			/* A loop that will not take an invoke is gone or at least not
+			 * servicing it, and an entry held against a control that is
+			 * never coming back is held forever: the held entry has already
+			 * consumed its timerfd and the callback that re-arms it is the
+			 * one that just failed. So the flags are set here and the queue
+			 * goes to the main loop, which is the only thing left that can
+			 * time it. */
+			pw_log_error("rt control: could not publish '%s'; the control loop takes its deadlines",
+					out->mixer_name);
+			out->codec.ctl.ok = usable != 0;
+			out->codec.ctl.quiesced = false;
+			/* The handover is done under the codec loop's lock. The main loop
+			 * is already blocked in this rebind and nothing on the codec
+			 * thread blocks back toward it, so the lock cannot deadlock; what
+			 * it buys is that the codec thread is not inside codec_request()
+			 * or rt_timer_cb() while the main loop writes the owner-only
+			 * queue fields. Without it the two loops really would touch the
+			 * array at the same instant, and a stale read of the ownership
+			 * flag could arm two timers for one entry.
+			 *
+			 * What is left after the unlock is narrower and unavoidable: a
+			 * codec_request() already dequeued on the codec side can still
+			 * append once. It appends to a queue the main loop now times, so
+			 * the entry is written rather than lost, and the output retires
+			 * with the node that owned it. */
+			pw_loop_lock(out->codec.pwloop);
+			owner_to_main_loop(out);
+			pw_loop_unlock(out->codec.pwloop);
+			/* The caller has to learn this rebind did not complete: the
+			 * handle is open but published nowhere, and a caller told
+			 * otherwise would not try again. */
+			return -EIO;
+		}
+	} else {
+		out->codec.ctl.ok = usable != 0;
+		out->codec.ctl.quiesced = false;
 	}
 	return res;
 }
@@ -579,7 +736,7 @@ void *rt_thread_fn(void *data)
 	 * was two threads entering one loop, which the loop notices and says so
 	 * with a pthread_equal assertion. */
 	pw_loop_enter(out->codec.pwloop);
-	while (out->codec.running)
+	while (vol_loadb(&out->codec.running))
 		pw_loop_iterate(out->codec.pwloop, -1);
 	pw_loop_leave(out->codec.pwloop);
 	return NULL;
@@ -610,7 +767,24 @@ void codec_thread_start(struct output *out)
 		out->codec.ctl.ok = false;
 	} else {
 		out->codec.loop = out->codec.pwloop->loop;
-		out->codec.running = true;
+		/* The deadline timer is created with the loop, before the thread
+		 * starts, so "this output has a codec thread" and "this output has
+		 * a codec timer" are one fact rather than two conditions that can
+		 * disagree -- and two conditions that can disagree is exactly how a
+		 * request ended up armed on one loop and its deadline timed on the
+		 * other. Nothing else has touched this loop yet, so adding the
+		 * source here is ordinary main-loop work. Without a timer this
+		 * output simply keeps the control-loop owner it already has. */
+		if (rt_timer_ensure(out) != 0) {
+			pw_log_warn("rt control: no timer for the codec loop; "
+					"staying on the control-loop timer");
+			out->codec.loop = NULL;
+			pw_loop_destroy(out->codec.pwloop);
+			out->codec.pwloop = NULL;
+			out->codec.ctl.ok = false;
+			return;
+		}
+		vol_storeb(&out->codec.running, true);
 		/* The thread utils matter. pw_thread_utils_create() uses
 		 * the default implementation, which is the plain pthread
 		 * one and has no RTKit to talk to; module-rt publishes its
@@ -631,12 +805,20 @@ void codec_thread_start(struct output *out)
 			 * it on the control loop. */
 			maemo_vol_state_arm(&out->vstate, out->codec.loop,
 					codec_request, out);
+			vol_storeb_rel(&out->codec.owner_main, false);
 			pw_log_info("rt control: codec loop owns the queue");
 		}
 		if (out->codec.thr == NULL) {
 			pw_log_warn("rt control: could not start the codec "
 					"thread; staying on the control-loop timer");
-			out->codec.running = false;
+			vol_storeb(&out->codec.running, false);
+			/* The timer went in with the loop and the loop is going
+			 * away, so it goes too: nothing will reach it again and
+			 * the teardown in output_stop() keys off the loop. */
+			if (out->codec.timer_added) {
+				close(out->codec.timer.fd);
+				out->codec.timer_added = false;
+			}
 			out->codec.loop = NULL;
 			pw_loop_destroy(out->codec.pwloop);
 			out->codec.pwloop = NULL;
@@ -726,9 +908,10 @@ int rt_timer_ensure(struct output *out)
 	out->codec.timer_added = true;
 	return 0;
 }
-/* Runs on the realtime thread. Two things only: write the control, and
- * hand back to the control loop so it can retire what was consumed.
- * Nothing here reads the queue. */
+/* Runs on the realtime thread. Two things only: write what is due, and hand
+ * back to the control loop what it needs to know. The queue belongs to this
+ * thread whenever this thread exists, so nothing here asks the control loop
+ * for permission and nothing on the control loop reaches in here. */
 void rt_timer_cb(struct spa_source *source)
 {
 	struct output *out = source->data;
@@ -744,6 +927,17 @@ void rt_timer_cb(struct spa_source *source)
 	if (!out->codec.pending)
 		return;
 
+	/* The queue can change hands while this timer is armed. The handover
+	 * disarms the fd and clears `pending`, but a wake already in hand when the
+	 * handover took the codec lock gets here anyway. Nothing is written and
+	 * nothing is retired from a queue this loop no longer owns: the main loop
+	 * has its own timer out for the entry now. */
+	if (vol_loadb_acq(&out->codec.owner_main)) {
+		pw_log_debug("rt step: '%s' queue belongs to the control loop now",
+				out->mixer_name);
+		return;
+	}
+
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	now = (uint64_t) ts.tv_sec * 1000000000u + ts.tv_nsec;
 
@@ -752,15 +946,65 @@ void rt_timer_cb(struct spa_source *source)
 	 * again for whatever the deadline still wants, and nothing is
 	 * written and nothing is retired until it has. */
 	if (now < out->codec.deadline) {
-		pw_log_debug("rt step: early wake %.3f ms before the deadline",
+		pw_log_debug("rt step: '%s' early wake %.3f ms before the deadline",
+			out->mixer_name,
 			(double) (out->codec.deadline - now) / 1e6);
 		rt_arm_at(out, rt_next_wake(out->codec.deadline, now));
 		return;
 	}
 
+	/* A control being swapped out is the one reason to consume nothing: the
+	 * entry stays armed and the publish callback, which runs on this loop,
+	 * re-arms it once there is a handle again. Nothing is re-armed here
+	 * because the deadline may already be behind us, and arming for a past
+	 * instant fires immediately -- on a realtime thread that is a spin for
+	 * as long as the rebind takes, and opening a mixer is milliseconds. This
+	 * is also not the same state as having no control at all, which has to
+	 * be written through the route rather than held forever. */
+	if (out->codec.ctl.quiesced) {
+		pw_log_debug("rt step: '%s' control quiesced, deadline held",
+			out->mixer_name);
+		return;
+	}
+
 	out->codec.pending = false;
 	{
-		rt_ctl_write(out, out->codec.step);
+		/* What chooses the channel is whether a control is usable now, not
+		 * whether a step exists. A substituted entry arrives with a step of
+		 * its own, so after a rebind that ended with no control the old test
+		 * saw a step, handed it to a closed handle, watched rt_ctl_write()
+		 * decline it, and retired the entry with nothing written at all. And
+		 * the step is settled here rather than at arm time for the same
+		 * reason: a rebind between the arming and this instant swapped the
+		 * dB scale under a stored step, and a number snapped onto the wrong
+		 * ladder is a corruption, not a rounding. */
+		bool usable = out->codec.ctl.elem != NULL && out->codec.ctl.ok;
+		long step = -1;
+
+		if (usable)
+			step = out->codec.step >= 0 ? out->codec.step :
+				rt_amp_to_step(out, out->codec.value);
+
+		if (step >= 0) {
+			out->codec.step = step;
+			rt_ctl_write(out, step);
+		} else if (!usable || !vol_loadb(&out->boost.sub)) {
+			/* Either there is no control at all, in which case the
+			 * substitution has nothing left to substitute and the route
+			 * is the only channel there is, or there is one with no
+			 * usable scale on a port that was never substituted. What is
+			 * deliberately not written is a substituted port whose own
+			 * control is open but unscaled: a route write lands on the
+			 * control the substitution exists to keep still. */
+			struct route_mirror m = { out->id, out->codec.value };
+			pw_log_debug("rt step: '%s' no usable control, handing %.4f to the route",
+					out->mixer_name, (double) out->codec.value);
+			spa_loop_invoke(pw_context_get_main_loop(impl->ctx)->loop,
+					route_write_cb, 0, &m, sizeof(m), false, impl);
+		} else {
+			pw_log_warn("rt step: '%s' has no channel for %.4f; level not written",
+					out->mixer_name, (double) out->codec.value);
+		}
 	}
 
 	/* The guard band, checked where it can actually be violated.
@@ -780,8 +1024,9 @@ void rt_timer_cb(struct spa_source *source)
 			? ((int64_t) out->codec.deadline - (int64_t) now) - margin
 			: ((int64_t) now - (int64_t) out->codec.deadline) - margin;
 		if (exposed > 0)
-			pw_log_warn("EXPOSED: music at codec max for %.3f ms (%s; "
+			pw_log_warn("EXPOSED: '%s' music at codec max for %.3f ms (%s; "
 					"late %.3f ms, guard %+.3f ms)",
+					out->mixer_name,
 					(double) exposed / 1e6,
 					raise ? "raise landed early"
 					    : "release landed late",
@@ -790,35 +1035,38 @@ void rt_timer_cb(struct spa_source *source)
 					(double) margin / 1e6);
 	}
 
-	done.now_ns = now;
-	done.step = out->codec.step;
-	done.amp = out->codec.value;
-	done.out_id = out->id;
-	spa_loop_invoke(pw_context_get_main_loop(impl->ctx)->loop,
-			rt_done_cb, 0, &done, sizeof(done), false, impl);
-
-	/* Retire here. The queue belongs to this thread now, so recording
-	 * what was written does not wait for a control loop that may be
-	 * busy with graph work; the accounting invoke above is only for
-	 * the log. */
+	/* Retire exactly as before: the write covered the armed entry and
+	 * anything that came due alongside it, and the queue keeps its deadline
+	 * order throughout. Recording what was written does not wait for a
+	 * control loop that may be busy with graph work. */
 	while (out->codec.hwq_len > 0 && out->codec.hwq[0].deadline <= now) {
-		out->codec.written = out->codec.hwq[0].value;
+		vol_storef(&out->codec.written, out->codec.hwq[0].value);
 		memmove(&out->codec.hwq[0], &out->codec.hwq[1],
 				(out->codec.hwq_len - 1) * sizeof(out->codec.hwq[0]));
 		out->codec.hwq_len--;
 	}
+
+	done.now_ns = now;
+	done.step = out->codec.step;
+	done.amp = out->codec.value;
+	done.out_id = out->id;
+	done.queue_empty = out->codec.hwq_len == 0 ? 1u : 0u;
+	spa_loop_invoke(pw_context_get_main_loop(impl->ctx)->loop,
+			rt_done_cb, 0, &done, sizeof(done), false, impl);
+
 	hwq_arm(out);
 }
-/* Runs on the control loop after a realtime write: retire the entries the
- * write covered, then arm the next one the ordinary way. */
+/* Runs on the control loop after a realtime write. It is a report, not a
+ * hand-over: the codec loop owns the queue and has already retired what the
+ * write covered, so the only thing to do here is what the main loop can only
+ * learn from the other side -- that the queue is empty, which is the moment
+ * the graph stops owing the mixer a cycle for a codec deadline. */
 int rt_done_cb(struct spa_loop *loop, bool async, uint32_t seq,
 		const void *data, size_t size, void *user_data)
 {
 	struct impl *impl = user_data;
 	const struct rt_done *done = data;
 	struct output *out;
-	struct timespec ts;
-	uint64_t now;
 
 	(void) loop; (void) async; (void) seq;
 	if (size != sizeof(*done))
@@ -830,21 +1078,8 @@ int rt_done_cb(struct spa_loop *loop, bool async, uint32_t seq,
 	if (out == NULL)
 		return 0;
 
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	now = (uint64_t) ts.tv_sec * 1000000000u + ts.tv_nsec;
-
-	/* The codec has jumped to the newest level, so anything due between
-	 * the write and now collapses into it -- the same rule the
-	 * control-loop drain applies. */
-	while (out->codec.hwq_len > 0 && out->codec.hwq[0].deadline <= now) {
-		memmove(&out->codec.hwq[0], &out->codec.hwq[1],
-				(out->codec.hwq_len - 1) * sizeof(out->codec.hwq[0]));
-		out->codec.hwq_len--;
-	}
-
-	if (out->codec.hwq_len == 0)
+	if (done->queue_empty)
 		hold_update(out);
-	hwq_arm(out);
 	return 0;
 }
 void hwq_arm(struct output *out)
@@ -856,40 +1091,40 @@ void hwq_arm(struct output *out)
 	if (out->codec.hwq_len == 0)
 		return;
 
-	/* When the sink can take a direct write, the timer belongs on the
-	 * mixer's realtime loop and nothing here is armed: the control loop
-	 * is out of the timing path entirely. */
-	if (out->codec.ctl.ok && out->codec.loop != NULL) {
-		/* A substituted control arrives with its own step: that is
-		 * already the number the hardware wants, and snapping it onto
-		 * a rung of a ladder that describes a different control would
-		 * be a corruption, not a rounding. */
-		long step = out->codec.hwq[0].step >= 0 ? out->codec.hwq[0].step :
-			rt_amp_to_step(out, out->codec.hwq[0].value);
-
-		/* No usable scale, so no direct write: the ordinary route
-		 * stays in charge, which is also the only route a device
-		 * without a control ever has. */
-		if (step >= 0 && rt_timer_ensure(out) == 0) {
-			/* Armed here, on the codec loop, from the queue: the
-			 * request reached this thread from the mixer's own data
-			 * loop, so no control loop hop sits between the cycle
-			 * that decided the instant and the timer that meets it. */
-			out->codec.deadline = out->codec.hwq[0].deadline;
-			out->codec.step = step;
-			out->codec.value = out->codec.hwq[0].value;
-			out->codec.raise = out->codec.hwq[0].raise;
-			out->codec.pending = true;
-			{
-				uint64_t now = now_ns();
-				rt_arm_at(out, rt_next_wake(out->codec.deadline, now));
-				pw_log_debug("rt arm: step %ld, deadline +%.3f ms",
-						step,
-						(double) (out->codec.deadline > now ?
-							(int64_t) (out->codec.deadline - now) / 1e6 : 0.0));
-			}
+	/* The codec loop owns this queue whenever it is the owner, control or no
+	 * control: what it does at expiry differs, not who times it. Only the
+	 * degraded case -- no codec thread, no timer, or a codec loop that
+	 * stopped taking invokes -- leaves the deadline to a main-loop timer,
+	 * and there the main loop owns the queue outright. The timer came into
+	 * existence with the loop, so there is no path in which this loop holds
+	 * the request arm and the main loop times the deadline; if the timer is
+	 * somehow not there the entry stays queued, because a queue timed by two
+	 * loops is worse than a deadline missed. */
+	if (!vol_loadb_acq(&out->codec.owner_main)) {
+		if (rt_timer_ensure(out) != 0) {
+			pw_log_error("rt control: '%s' has no timer; deadline not armed",
+					out->mixer_name);
 			return;
 		}
+		out->codec.deadline = out->codec.hwq[0].deadline;
+		out->codec.value = out->codec.hwq[0].value;
+		out->codec.raise = out->codec.hwq[0].raise;
+		/* The raw step, -1 when the entry wants the ladder: the number
+		 * the hardware gets is settled at expiry, from the control open
+		 * then, not from one that was open when this was armed. */
+		out->codec.step = out->codec.hwq[0].step;
+		out->codec.pending = true;
+		{
+			uint64_t now = now_ns();
+			rt_arm_at(out, rt_next_wake(out->codec.deadline, now));
+			pw_log_debug("rt arm: '%s' amp %.4f step %ld, deadline +%.3f ms",
+					out->mixer_name,
+					(double) out->codec.value,
+					out->codec.step,
+					(double) (out->codec.deadline > now ?
+						(int64_t) (out->codec.deadline - now) / 1e6 : 0.0));
+		}
+		return;
 	}
 
 	due = out->codec.hwq[0].deadline;
@@ -1114,7 +1349,7 @@ int codec_request(void *user_data, uint64_t deadline_ns, bool raise)
 	if (!found) {
 		/* Nothing to sit behind: aim against the level the hardware
 		 * actually holds, not against a queued entry. */
-		if (desired > out->codec.written)
+		if (desired > written)
 			deadline_ns = (uint64_t) ((int64_t) deadline_ns + margin);
 		else
 			deadline_ns = ((int64_t) deadline_ns - margin > 0)
@@ -1158,7 +1393,8 @@ int codec_request(void *user_data, uint64_t deadline_ns, bool raise)
 		pw_log_debug("codec %s -> %s armed for +%.3f ms (queue %u)"
 				" | margin %+.3f ms"
 				" | sync %d | hw %.4f"
-				" | asked +%.3f ms | shift %+.3f ms | behind %d | qlen %u",
+				" | asked +%.3f ms | shift %+.3f ms | behind %d | qlen %u"
+				" | '%s'",
 				raise ? "raise" : "release", want,
 				deadline_ns > now ? (double) (deadline_ns - now) / 1e6
 						  : 0.0, out->codec.hwq_len,
@@ -1166,7 +1402,7 @@ int codec_request(void *user_data, uint64_t deadline_ns, bool raise)
 				vol_loadb(&out->sink.sync), (double) vol_loadf(&out->codec.amp),
 				asked_ns > now ? (double) (asked_ns - now) / 1e6 : 0.0,
 				(double) ((int64_t) deadline_ns - (int64_t) asked_ns) / 1e6,
-				behind, (unsigned int) qlen_before);
+				behind, (unsigned int) qlen_before, out->mixer_name);
 	}
 
 	/* The release is in the queue now, so the graph is no longer needed to
@@ -1211,6 +1447,10 @@ void hw_timer_cb(void *data, uint64_t expirations)
 	float value = -1.0f;
 	unsigned int done = 0;
 
+	/* The degraded path: there is no codec thread for this output, so the
+	 * main loop owns its queue outright -- drains it, writes the route and
+	 * re-arms its own timer. Nothing here reaches into a queue another
+	 * thread might be touching, because there is no other thread. */
 	(void) expirations;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	now = (uint64_t) ts.tv_sec * 1000000000u + ts.tv_nsec;
@@ -1256,7 +1496,7 @@ void hw_timer_cb(void *data, uint64_t expirations)
 
 	pw_log_info("codec -> %.4f (%u due, %u still queued)",
 			(double) value, done, out->codec.hwq_len);
-	out->codec.written = value;
+	vol_storef(&out->codec.written, value);
 
 	/* Nothing in this queue is a user level: it is fed only by the
 	 * mixer's absolute-volume arming, so the drain never persists.
@@ -1271,9 +1511,10 @@ void hw_timer_cb(void *data, uint64_t expirations)
 	}
 
 	/* Nothing owed: the mixer may stop asking for the extra cycles it
-	 * only needed to arm this write. */
+	 * only needed to arm this write. This is the main loop, so the hold is
+	 * recomputed here rather than asked for. */
 	if (out->codec.hwq_len == 0)
-		hold_update_async(out, false);
+		hold_update(out);
 	hwq_arm(out);
 }
 int write_route_volume(struct output *out, float amp, bool save)

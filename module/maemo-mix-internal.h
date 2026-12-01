@@ -71,6 +71,16 @@ static inline bool vol_loadb(const bool *p)
 static inline void vol_storeb(bool *p, bool v)
 { __atomic_store(p, &v, __ATOMIC_RELAXED); }
 
+/* The pair for the queue ownership flag, which needs more than relaxed. The
+ * codec loop reads it to decide which timer to arm, and the main loop stores it
+ * next to moving the request arm, so a reader that sees the new value has to
+ * see the arm that moved with it: store-release and load-acquire are what say
+ * that the writes either side of the flag are visible in that order. */
+static inline bool vol_loadb_acq(const bool *p)
+{ bool v; __atomic_load(p, &v, __ATOMIC_ACQUIRE); return v; }
+static inline void vol_storeb_rel(bool *p, bool v)
+{ __atomic_store(p, &v, __ATOMIC_RELEASE); }
+
 /* The 64-bit pair matters on a 32-bit target: a plain int64_t load is not
  * one instruction there, so a margin read on the codec thread can see the
  * low half of one value and the high half of another. The margins are the
@@ -176,15 +186,49 @@ struct codec {
 
 	unsigned int hwq_head, hwq_len;
 
-	/* ---- realtime control write (proof of concept) ----
+	/* ---- realtime control write ----
 	 *
-	 * The queue and every decision about it stay on the control loop.
-	 * What moves to the mixer's data loop is the delivery: a timer armed
-	 * on the data loop fires on the realtime thread, and the control
-	 * write -- measured at a few microseconds on this codec -- happens
-	 * there instead of being marshalled through the route parameter into
-	 * whichever process owns the card. That removes both unbounded hops
-	 * the timing used to depend on.
+	 * One owner for the queue: whichever loop owns the timer that meets the
+	 * deadlines owns hwq, hwq_len and every field below as far as `raise`
+	 * inclusive, and the other loop never touches them -- not to read, not
+	 * to retire. That is codec.owner_main: false once the codec thread and
+	 * its timer are both up, true before that and true if either could not be
+	 * made, and true again on the one failure -- a codec loop that stops
+	 * taking invokes -- where an entry would otherwise be left with nothing
+	 * timing it. It is not `loop != NULL`, which only says the loop object
+	 * exists and is what teardown and the thread wake use. The entry points
+	 * allowed to touch the queue are codec_request(), hwq_arm(),
+	 * rt_timer_cb() and rt_done_cb() on the codec side, and hw_timer_cb() on
+	 * the main-loop side; anything else that wants something from it asks for
+	 * it with an invoke.
+	 *
+	 * What does cross, and how:
+	 *   ctl.ok, ctl.quiesced -- set and cleared by the quiesce and publish
+	 *     callbacks, which run on the codec loop, and by the open and close
+	 *     path on the main loop while quiesced is set -- which is exactly the
+	 *     window in which the codec timer is not running, so the two writers
+	 *     cannot overlap. The main loop asks for the change with a blocking
+	 *     invoke and writes the flags itself only in that window and in the
+	 *     no-codec-loop case.
+	 *   ctl.elem, mixer, lo, hi, db_lo, db_hi, has_db -- written on the main
+	 *     loop while the codec loop is quiesced, read on the codec loop.
+	 *   codec.running -- main loop writes it at thread start and at stop,
+	 *     the codec thread reads it to know when to leave the loop.
+	 *   codec.written -- the level the hardware last holds, through the vol_*
+	 *     helpers. The queue owner writes it at expiry, but the route and
+	 *     target paths write it from the main loop too, whenever they learn
+	 *     the hardware moved without a codec write, so it is a crossing and
+	 *     not owner-private bookkeeping.
+	 *   codec.amp, boost.*, sink.sync, sink.owe_release and
+	 *     the margins -- main loop writes, codec loop reads, through the
+	 *     vol_* helpers.
+	 *   the rt_done and route_mirror payloads -- copies, handed over.
+	 *
+	 * The delivery: a timer armed on the codec loop fires on the realtime
+	 * thread, and the control write -- measured at a few microseconds on
+	 * this codec -- happens there instead of being marshalled through the
+	 * route parameter into whichever process owns the card. That removes
+	 * both unbounded hops the timing used to depend on.
 	 *
 	 * The element is named in the module arguments for now. It belongs
 	 * to the ALSA device, which is the only party that knows which
@@ -201,6 +245,12 @@ struct codec {
 		long db_lo, db_hi;	/* element's own scale, 0.01 dB */
 		bool has_db;
 		bool ok;
+		/* Set while the control is being swapped out from under the
+		 * codec loop. Distinct from `ok`: `ok == false` also means "this
+		 * output has no usable control, use the route", and an entry due
+		 * in that state must be written, not re-armed forever. Only the
+		 * quiesce and publish callbacks on the codec loop touch it. */
+		bool quiesced;
 	} ctl;
 
 	/* What rt_ctl currently holds open, so a route announcement can tell
@@ -215,6 +265,15 @@ struct codec {
 	struct spa_thread *thr;		/* the thread running it */
 	struct spa_thread_utils *tu;	/* who made it: module-rt's, so RTKit applies */
 	bool running;
+
+	/* True when the main loop owns the queue for this output: it is the
+	 * owner from the start, and the codec loop takes the queue over only
+	 * when the thread and its timer both came up. It flips back here on the
+	 * one failure that can strand an entry -- a codec loop that stops taking
+	 * invokes mid-flight -- because a queue nobody times is a release that
+	 * never lands. Distinct from `loop != NULL`, which says the loop object
+	 * exists and is what teardown and the thread wake use. */
+	bool owner_main;
 
 	struct spa_source timer;
 
