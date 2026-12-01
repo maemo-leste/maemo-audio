@@ -497,6 +497,7 @@ mixer_port_use_buffers(void *object,
 					res = -EINVAL;
 					goto error;
 				}
+				b->mapped |= 1u << j;
 				SPA_FLAG_SET(b->flags, BUFFER_FLAG_MAPPED);
 				spa_log_debug(this->log, "%p: mmap %d on buffer %d %d %p %p",
 							this, j, i, d[j].type, data, b);

@@ -38,6 +38,7 @@ void maemo_vol_state_init(struct maemo_vol_state *s)
 	 * rather than a blank someone has to remember to fill in. */
 	atomic_store_explicit(&s->pub, pack(1.0f, false, 0), memory_order_release);
 	atomic_init(&s->aux, f2b(1.0f));
+	atomic_init(&s->arm_seq, 0u);
 	atomic_init(&s->timing, 0);
 	atomic_init(&s->abs_data, 0u);
 	for (unsigned i = 0; i < MAEMO_ABS_PEERS; i++)
@@ -151,25 +152,26 @@ void maemo_vol_state_arm(struct maemo_vol_state *state,
 		struct spa_loop *control_loop, maemo_vol_codec_fn fn,
 		void *user_data)
 {
+	uint32_t seq;
+
 	if (state == NULL)
 		return;
-	/* Three plain fields read by a data loop that can run at any moment,
-	 * so the order is the protocol: the loop and the user data go in
-	 * first, the function last. A reader that sees a function has
-	 * therefore also seen what it belongs to; a reader that sees none
-	 * refuses the request, which is the same answer as not being armed
-	 * yet. Clearing goes the other way -- function first -- so nobody can
-	 * pick up a live function with a stale pair. */
-	if (fn == NULL) {
-		state->arm_fn = NULL;
-		state->arm_loop = NULL;
-		state->arm_data = NULL;
-		return;
-	}
-	state->arm_data = user_data;
-	state->arm_loop = control_loop;
+
+	/* Odd while the triple is being written, even when it can be read.
+	 * Disarming is the same dance with an empty triple, so a reader can
+	 * never take a live function out of a half-cleared pair -- which is
+	 * the window a plain store of the function first left open, because a
+	 * reader that saw the old function could still see a cleared data
+	 * pointer and call the module with NULL user data. */
+	seq = atomic_load_explicit(&state->arm_seq, memory_order_relaxed);
+	atomic_store_explicit(&state->arm_seq, seq + 1, memory_order_relaxed);
 	atomic_thread_fence(memory_order_release);
-	state->arm_fn = fn;
+
+	state->arm.loop = fn != NULL ? control_loop : NULL;
+	state->arm.fn = fn;
+	state->arm.data = fn != NULL ? user_data : NULL;
+
+	atomic_store_explicit(&state->arm_seq, seq + 2, memory_order_release);
 }
 
 /* Runs on the control loop. All it does is hand the pair to the module: the
@@ -201,14 +203,31 @@ void maemo_vol_request_codec_at(struct maemo_vol_state *state,
 {
 	struct maemo_vol_request r;
 	struct timespec ts;
-	struct spa_loop *loop;
-	int (*fn)(void *, uint64_t, bool);
+	struct spa_loop *loop = NULL;
+	int (*fn)(void *, uint64_t, bool) = NULL;
+	void *data = NULL;
+	unsigned tries;
 
 	if (state == NULL)
 		return;
-	fn = state->arm_fn;
-	atomic_thread_fence(memory_order_acquire);
-	loop = state->arm_loop;
+
+	/* Seqlock read. A writer is rare and short, so a handful of retries is
+	 * enough to say "not now" without ever waiting on it: an unarmed
+	 * request is the same answer as a request that missed the window, the
+	 * next cycle arms again. */
+	for (tries = 0; tries < 8; tries++) {
+		uint32_t s1 = atomic_load_explicit(&state->arm_seq,
+				memory_order_acquire);
+		if (s1 & 1u)
+			continue;
+		fn = state->arm.fn;
+		loop = state->arm.loop;
+		data = state->arm.data;
+		atomic_thread_fence(memory_order_acquire);
+		if (atomic_load_explicit(&state->arm_seq, memory_order_relaxed) != s1)
+			continue;
+		break;
+	}
 	if (loop == NULL || fn == NULL)
 		return;
 
@@ -226,7 +245,7 @@ void maemo_vol_request_codec_at(struct maemo_vol_state *state,
 		(rate ? delay_frames * 1000000000ull / rate : 0);
 	r.raise = raise ? 1 : 0;
 	r.fn = fn;
-	r.data = state->arm_data;
+	r.data = data;
 
 	/* Copied by value into the invoke queue: nothing is allocated on the
 	 * data loop and nothing has to outlive the call. */

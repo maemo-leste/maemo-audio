@@ -354,9 +354,10 @@ static int on_app_md_property(void *data, uint32_t subject,
 		pw_log_info("the user asked for %s on subject %u", value, subject);
 
 	if (impl->out == NULL || subject != impl->out->sink.bound_id)
-		pw_log_debug("target from subject=%u (mixer=%s) -- applied "
+		pw_log_debug("target from subject=%u (mixer=%u) -- applied "
 				"anyway; one user volume",
-				subject, impl->out ? "none" : "none");
+				subject,
+				impl->out ? impl->out->sink.bound_id : 0);
 
 	free(impl->app_target);
 	impl->app_target = value != NULL ? strdup(value) : NULL;
@@ -913,10 +914,19 @@ static void output_stop(struct output *o)
 	}
 	rt_ctl_close(o);
 
-	/* The two device hooks are not removed here: each is removed by the
-	 * destroy event of the device it belongs to, which is the only moment
-	 * the list head it writes back to is certainly alive. */
-
+	/* A hook is removed only for a device we still hold a pointer to. The
+	 * destroy event of a device clears that pointer and removes the hook
+	 * itself, so a pointer still set means the device is alive and its
+	 * list head is writable; removing a hook whose device has gone is a
+	 * write into freed memory, which is what the first version of this
+	 * did under valgrind. The route device is not necessarily the card
+	 * device, so the two are tested separately. */
+	if (o->card_dev != NULL)
+		spa_hook_remove(&o->card_dev_hook);
+	if (o->route.dev != NULL) {
+		spa_hook_remove(&o->route.dev_hook);
+		spa_hook_remove(&o->route.dev_info_hook);
+	}
 	while (o->n_peers > 0) {
 		o->n_peers--;
 		maemo_port_data_unref(o->peers[o->n_peers].data);
@@ -940,6 +950,16 @@ static void output_free(struct output *o)
 	o->card_dev = NULL;
 	spa_list_remove(&o->link);
 
+	/* The current pointer goes now, not after the node destroy: destroying
+	 * the node re-enters the global handlers, a route announcement can
+	 * arrive there, and an announcement that cannot find this output falls
+	 * back to impl->out and would build a mixer on an output that is being
+	 * taken apart. If another card is still here the slider belongs to it
+	 * now, which is also the promotion nothing else does. */
+	if (impl->out == o)
+		impl->out = spa_list_is_empty(&impl->outputs) ? NULL :
+			spa_list_first(&impl->outputs, struct output, link);
+
 	/* The node goes before anything it can reach is taken away: a mix
 	 * handle still running holds a pointer to this output's state, so the
 	 * node has to be gone before the thread, the loop and the state are. */
@@ -956,8 +976,6 @@ static void output_free(struct output *o)
 	spa_list_for_each(st, &impl->streams, link)
 		if (st->out == o)
 			st->out = NULL;
-	if (impl->out == o)
-		impl->out = NULL;
 
 
 	maemo_route_port_watches_clear(o);
@@ -1345,10 +1363,47 @@ static void on_global_removed(void *data, struct pw_global *global)
 	}
 }
 
+/* The context disconnects every core before it destroys the modules, so a
+ * self connection still held when the module's own destroy runs is a pointer
+ * to a freed core, and pw_core_disconnect() on it reads the block it has just
+ * released. This is the moment the core is certainly still alive, and the
+ * proxies that live on it -- the registry on the core, the metadata on the
+ * registry -- are still destroyable here. */
+static void on_context_destroy(void *data)
+{
+	struct impl *impl = data;
+
+	/* Once the connection is gone so is everything under it, hooks
+	 * included, and a hook whose proxy has been freed must not be touched:
+	 * spa_hook_remove() writes to the list head inside the proxy. The
+	 * pointer is what says whether the ground under those hooks is still
+	 * there, so it is also what makes this safe to call twice -- the
+	 * module's own destroy runs it again on a shutdown, where the context
+	 * event has already been through. */
+	if (impl->self_core == NULL)
+		return;
+
+	spa_hook_remove(&impl->app_md_hook);
+	spa_hook_remove(&impl->self_registry_hook);
+	if (impl->app_md != NULL) {
+		pw_proxy_destroy((struct pw_proxy *) impl->app_md);
+		impl->app_md = NULL;
+	}
+	if (impl->self_registry != NULL) {
+		pw_proxy_destroy((struct pw_proxy *) impl->self_registry);
+		impl->self_registry = NULL;
+	}
+	if (impl->self_core != NULL) {
+		pw_core_disconnect(impl->self_core);
+		impl->self_core = NULL;
+	}
+}
+
 static const struct pw_context_events context_events = {
 	PW_VERSION_CONTEXT_EVENTS,
 	.global_added = on_global_added,
 	.global_removed = on_global_removed,
+	.destroy = on_context_destroy,
 };
 
 /* ---- absolute streams ----
@@ -1844,18 +1899,10 @@ static void on_module_destroy(void *data)
 	spa_hook_remove(&impl->ctx_hook);
 	spa_hook_remove(&impl->mod_hook);
 
-	/* Tear the client connection down before anything else that could
-	 * still hold a reference into it, and in the reverse order of
-	 * creation: the metadata proxy lives on the registry, the registry
-	 * on the core. */
-	spa_hook_remove(&impl->app_md_hook);
-	spa_hook_remove(&impl->self_registry_hook);
-	if (impl->app_md)
-		pw_proxy_destroy((struct pw_proxy *) impl->app_md);
-	if (impl->self_registry)
-		pw_proxy_destroy((struct pw_proxy *) impl->self_registry);
-	if (impl->self_core)
-		pw_core_disconnect(impl->self_core);
+	/* Under a shutdown this has already happened, from the context's own
+	 * destroy event while the core was alive. Under a module unload the
+	 * context survives, so the same teardown runs here. */
+	on_context_destroy(impl);
 
 	spa_hook_remove(&impl->md_hook);
 
@@ -1873,8 +1920,18 @@ static void on_module_destroy(void *data)
 	 * output cannot go before its node does. What must not survive is
 	 * anything that runs: the codec thread, its loop and timer, the ALSA
 	 * handle, and the arm that could call back into the module. */
-	spa_list_for_each_safe(o, on, &impl->outputs, link)
+	spa_list_for_each_safe(o, on, &impl->outputs, link) {
+		/* The mixer node outlives this, and its input ports carry
+		 * watches that reach back into this output: a port configured
+		 * after the module is gone would hand the mixer a freed state
+		 * and refresh latency through a freed context. The device
+		 * hooks are removed here too, by output_stop(), because at
+		 * unload the devices are normally still alive. */
+		maemo_route_port_watches_clear(o);
+		mixer_hold_property(o, false);
 		output_stop(o);
+		o->impl = NULL;
+	}
 
 	spa_list_for_each_safe(st, stn, &impl->streams, link) {
 		spa_hook_remove(&st->listener);

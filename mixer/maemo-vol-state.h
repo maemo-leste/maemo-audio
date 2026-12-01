@@ -61,9 +61,19 @@ struct maemo_vol_state {
 	 * output, so the arm belongs to the state: file-scope statics can
 	 * name only one output, which is right while there is one mixer in
 	 * the process and wrong the moment a second card is heard on. */
-	struct spa_loop *arm_loop;
-	int (*arm_fn)(void *user_data, uint64_t deadline_ns, bool raise);
-	void *arm_data;
+	/* The arm triple, read by a data loop that can run at any moment. It
+	 * has to be read as one value, and a fence over three plain stores does
+	 * not make that defined -- a fence needs an atomic operation on both
+	 * sides to form a release sequence. So it is a seqlock: the writer
+	 * bumps the sequence to odd, writes the triple, bumps it to even; a
+	 * reader takes the sequence, the triple and the sequence again and
+	 * believes the triple only if both readings are even and equal. */
+	_Atomic uint32_t arm_seq;
+	struct {
+		struct spa_loop *loop;
+		int (*fn)(void *user_data, uint64_t deadline_ns, bool raise);
+		void *data;
+	} arm;
 
 	/* Who to tell when a mix port learns its peer, or stops having one.
 	 * Per state and not process-wide: the instance that was handed this

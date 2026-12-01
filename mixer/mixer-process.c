@@ -38,13 +38,14 @@ int mixer_clear_buffers(struct impl *this, struct port *port)
 		struct buffer *b = &port->buffers[i];
 		if (SPA_FLAG_IS_SET(b->flags, BUFFER_FLAG_MAPPED)) {
 			for (j = 0; j < b->buffer->n_datas; j++) {
-				if (b->datas[j]) {
+				if (b->datas[j] != NULL && (b->mapped & (1u << j))) {
 					spa_log_debug(this->log, "%p: unmap buffer %d data %d %p",
 							this, i, j, b->datas[j]);
 					munmap(b->datas[j], b->buffer->datas[j].maxsize);
 					b->datas[j] = NULL;
 				}
 			}
+			b->mapped = 0;
 			SPA_FLAG_CLEAR(b->flags, BUFFER_FLAG_MAPPED);
 		}
 	}

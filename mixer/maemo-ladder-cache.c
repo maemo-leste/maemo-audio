@@ -65,12 +65,16 @@ double *maemo_vol_parse_cb_csv(const char *csv, unsigned *count)
 			continue;
 		}
 		if (errno == ERANGE || !isfinite(d)) {
-			/* strtod reports overflow as ERANGE but parses the
-			 * text "nan" and "inf" cleanly, and a non-finite rung
-			 * compares equal to everything, so the map it builds
-			 * produces NaN at every step. Skip the entry. */
-			p = end;
-			continue;
+			/* Refuse the whole ladder. A rung is positional --
+			 * entry i describes hardware step i -- so dropping a
+			 * non-finite value, however well it parsed, silently
+			 * renames every hardware step after it, and the top
+			 * rung is the ceiling an absolute sound may ask for.
+			 * strtod reports overflow as ERANGE and parses "nan"
+			 * and "inf" cleanly; both are a rung misread, not a
+			 * stray character. */
+			free(v);
+			return NULL;
 		}
 
 		if (n == cap) {

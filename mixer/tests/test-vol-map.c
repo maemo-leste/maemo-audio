@@ -131,9 +131,13 @@ int main(void)
 			fabs(d_lo - d_hi));
 	CHECK(d_lo != d_hi, "confirmed: the tie is not exact in binary");
 	/* And the map still resolves it upward, which is the whole point. */
-	CHECK(maemo_vol_map_hw_step(maemo_vol_map_new(SLIDER, N_SLIDER,
-			LADDER, N_LADDER), 2) == 1,
-			"map resolves the float32 tie upward anyway");
+	{
+		struct maemo_vol_map *m = maemo_vol_map_new(SLIDER, N_SLIDER,
+				LADDER, N_LADDER);
+		CHECK(maemo_vol_map_hw_step(m, 2) == 1,
+				"map resolves the float32 tie upward anyway");
+		maemo_vol_map_free(m);
+	}
 
 	printf("\ncentibel conversion\n");
 	CHECK(NEAR(maemo_vol_cb_to_amp(0.0), 1.0),

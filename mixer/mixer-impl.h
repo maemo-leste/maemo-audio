@@ -97,6 +97,11 @@ struct buffer {
 #define BUFFER_FLAG_QUEUED	(1 << 0)
 #define BUFFER_FLAG_MAPPED	(1 << 1)
 	uint32_t flags;
+	/* Which data planes this node mapped itself, as opposed to planes the
+	 * buffer arrived with. BUFFER_FLAG_MAPPED says a plane was mapped; it
+	 * cannot say which, and unmapping a plane the core still owns removes
+	 * a mapping the core is still using. */
+	uint32_t mapped;
 
 	struct spa_list link;
 	struct spa_buffer *buffer;
