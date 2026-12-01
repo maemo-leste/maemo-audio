@@ -24,8 +24,17 @@ struct rt_cmd {
  * reporting only was removed; re-add it as its own struct if the codec
  * timing ever needs measuring again. */
 struct rt_done {
+	uint32_t out_id;
 	uint64_t now_ns;
 	long step;
+	float amp;
+};
+
+/* The level the codec just wrote, mirrored into the sink's route on the
+ * control loop. Named by id for the same reason as the hold request: the
+ * request is deferred and the output may be gone by the time it lands. */
+struct route_mirror {
+	uint32_t out_id;
 	float amp;
 };
 uint64_t now_ns(void)
@@ -783,8 +792,9 @@ void rt_timer_cb(struct spa_source *source)
 	done.now_ns = now;
 	done.step = out->codec.step;
 	done.amp = out->codec.value;
+	done.out_id = out->id;
 	spa_loop_invoke(pw_context_get_main_loop(impl->ctx)->loop,
-			rt_done_cb, 0, &done, sizeof(done), false, out);
+			rt_done_cb, 0, &done, sizeof(done), false, impl);
 
 	/* Retire here. The queue belongs to this thread now, so recording
 	 * what was written does not wait for a control loop that may be
@@ -803,14 +813,21 @@ void rt_timer_cb(struct spa_source *source)
 int rt_done_cb(struct spa_loop *loop, bool async, uint32_t seq,
 		const void *data, size_t size, void *user_data)
 {
-	struct output *out = user_data;
+	struct impl *impl = user_data;
 	const struct rt_done *done = data;
+	struct output *out;
 	struct timespec ts;
 	uint64_t now;
 
 	(void) loop; (void) async; (void) seq;
 	if (size != sizeof(*done))
 		return -EINVAL;
+
+	/* Deferred, so the output it was armed for may have been retired in
+	 * the meantime; the id is what says so. */
+	out = output_lookup(impl, done->out_id);
+	if (out == NULL)
+		return 0;
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	now = (uint64_t) ts.tv_sec * 1000000000u + ts.tv_nsec;
@@ -1056,8 +1073,7 @@ int codec_request(void *user_data, uint64_t deadline_ns, bool raise)
 	written = vol_loadf(&out->codec.written);
 	if (out->codec.hwq_len == 0 && written >= 0.0f &&
 	    fabsf(desired - written) < 1e-6f) {
-		out->sink.owe_release = false;
-		hold_update_async(out);
+		hold_update_async(out, true);
 		return 0;
 	}
 
@@ -1153,11 +1169,10 @@ int codec_request(void *user_data, uint64_t deadline_ns, bool raise)
 
 	/* The release is in the queue now, so the graph is no longer needed to
 	 * meet it, the codec timer writes it on its own loop. Until this point
-	 * the hold was what kept a cycle coming. */
-	if (!raise && out->sink.owe_release) {
-		out->sink.owe_release = false;
-		hold_update_async(out);
-	}
+	 * the hold was what kept a cycle coming. The flag itself is the main
+	 * loop's to clear -- it is the thread that sets it. */
+	if (!raise && out->sink.owe_release)
+		hold_update_async(out, true);
 
 	hwq_arm(out);
 	return 0;
@@ -1169,13 +1184,19 @@ int codec_request(void *user_data, uint64_t deadline_ns, bool raise)
 static int route_write_cb(struct spa_loop *loop, bool async, uint32_t seq,
 		const void *data, size_t size, void *user_data)
 {
-	float amp;
+	struct impl *impl = user_data;
+	const struct route_mirror *m = data;
+	struct output *out;
 
 	(void) loop; (void) async; (void) seq;
-	if (size != sizeof(amp))
+	if (size != sizeof(*m))
 		return 0;
-	memcpy(&amp, data, sizeof(amp));
-	write_route_volume(user_data, amp, false);
+
+	out = output_lookup(impl, m->out_id);
+	if (out == NULL)
+		return 0;
+
+	write_route_volume(out, m->amp, false);
 	return 0;
 }
 
@@ -1241,14 +1262,16 @@ void hw_timer_cb(void *data, uint64_t expirations)
 	 * On a substituted port the mirror is worse than pointless: a route
 	 * param always lands on the control the route declares, which is the
 	 * one the substitution exists to keep still. */
-	if (!out->boost.sub)
+	if (!out->boost.sub) {
+		struct route_mirror m = { out->id, value };
 		spa_loop_invoke(pw_context_get_main_loop(out->impl->ctx)->loop,
-				route_write_cb, 0, &value, sizeof(value), true, out);
+				route_write_cb, 0, &m, sizeof(m), false, out->impl);
+	}
 
 	/* Nothing owed: the mixer may stop asking for the extra cycles it
 	 * only needed to arm this write. */
 	if (out->codec.hwq_len == 0)
-		hold_update_async(out);
+		hold_update_async(out, false);
 	hwq_arm(out);
 }
 int write_route_volume(struct output *out, float amp, bool save)

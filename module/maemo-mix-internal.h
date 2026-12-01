@@ -389,6 +389,12 @@ struct sink_ref {
 struct output {
 	struct spa_list link;		/* on impl->outputs */
 
+	/* Never zero, never reused. A deferred request from the codec thread
+	 * names its output by this rather than by a pointer, because the
+	 * request can land after the output has been freed; see
+	 * hold_update_async(). */
+	uint32_t id;
+
 	/* Hand-off listeners on this output's mixer ports. One per input port,
 	 * so a mixer created later for a link on that port is still given the
 	 * state; see maemo_route_handoff_state(). */
@@ -528,6 +534,7 @@ struct impl {
 	char vsink_prefix[128];		/* mixer names are <prefix>.<card> */
 	uint32_t default_channels;	/* route channels until a route says otherwise */
 	struct spa_list outputs;	/* one struct output per audio device */
+	uint32_t out_seq;		/* output ids, handed out in order, never reused */
 };
 
 /* What the device itself says about its hardware volume.
@@ -612,7 +619,8 @@ int write_route_volume(struct output *out, float amp, bool save);
 void apply_tuning(struct output *out, const char *csv);
 bool dev_usable(struct output *out);
 void hold_update(struct output *out);
-void hold_update_async(struct output *out);
+void hold_update_async(struct output *out, bool clear_owed);
+struct output *output_lookup(struct impl *impl, uint32_t id);
 
 /* ---- the level ---- */
 

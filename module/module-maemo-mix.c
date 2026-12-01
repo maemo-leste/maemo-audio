@@ -548,11 +548,29 @@ static int sink_name_match(void *data, struct pw_global *global)
  * So: hold while any stream runs, release only when none do. The property
  * write is skipped when the value is unchanged, so this costs a
  * recalculation on a real transition and nothing otherwise. */
+struct hold_req {
+	uint32_t out_id;
+	uint32_t clear_owed;
+};
+
 static int hold_update_invoke(struct spa_loop *loop, bool async, uint32_t seq,
 		const void *data, size_t size, void *user_data)
 {
-	(void) loop; (void) async; (void) seq; (void) data; (void) size;
-	hold_update(user_data);
+	struct impl *impl = user_data;
+	const struct hold_req *r = data;
+	struct output *out;
+
+	(void) loop; (void) async; (void) seq;
+	if (size != sizeof(*r))
+		return -EINVAL;
+
+	out = output_lookup(impl, r->out_id);
+	if (out == NULL)
+		return 0;
+
+	if (r->clear_owed)
+		out->sink.owe_release = false;
+	hold_update(out);
 	return 0;
 }
 
@@ -563,19 +581,57 @@ static int hold_update_invoke(struct spa_loop *loop, bool async, uint32_t seq,
  * done elsewhere -- on the device it did assert, from the codec thread, in
  * pw_impl_node_update_properties(). So the thread that owes the change says
  * so on the main loop instead of doing it itself.
+ *
+ * It does not wait, and the direction matters. Everything the codec thread
+ * asks for here is a release: the acquire is already synchronous on the main
+ * loop, in duck_publish(), which sets owe_release and recomputes the hold
+ * when it sees an absolute stream running -- before the mixer's cycle can
+ * arm anything, so the hold is in place before a deadline exists. What comes
+ * from the codec thread is only "the release is in the codec's own queue
+ * now, the graph is no longer needed to meet it", and a release that lands a
+ * main-loop iteration late costs a few extra cycles and nothing else.
+ * Waiting was the dangerous half: it made the realtime thread depend on a
+ * loop that may be deep in graph work, which is the one edge a deadlock
+ * needs, and it wrote owe_release -- a flag the main loop also sets -- from
+ * the wrong thread to do it.
+ *
+ * Deferred means the output can be gone when this lands: output_stop()
+ * joins the codec thread, but a request queued before the join is still in
+ * the deferred list when output_free() runs. Hence the id, and hence the
+ * request is dropped rather than followed.
  */
-void hold_update_async(struct output *out)
+void hold_update_async(struct output *out, bool clear_owed)
 {
 	struct impl *impl = out->impl;
 	struct spa_loop *loop = pw_context_get_main_loop(impl->ctx)->loop;
+	struct hold_req r = { out->id, clear_owed ? 1u : 0u };
 
-	spa_loop_invoke(loop, hold_update_invoke, 0, NULL, 0, true, out);
+	spa_loop_invoke(loop, hold_update_invoke, 0, &r, sizeof(r), false, impl);
 }
 
 void hold_update(struct output *out)
 {
 	bool hold = out->n_running > 0 || out->sink.owe_release;
 	mixer_hold_property(out, hold);
+}
+
+/* What a deferred request from the codec thread resolves its target with.
+ * The codec thread is joined in output_stop(), but a request it queued
+ * before the join is still in the main loop's deferred list, and
+ * output_free() runs right after the join -- so the request carries an id
+ * and is dropped when no live output answers to it. Ids are never reused,
+ * so a stale id cannot be mistaken for a new output. */
+struct output *output_lookup(struct impl *impl, uint32_t id)
+{
+	struct output *o;
+
+	if (id == 0)
+		return NULL;
+
+	spa_list_for_each(o, &impl->outputs, link)
+		if (o->id == id)
+			return o;
+	return NULL;
 }
 
 static void mixer_hold_property(struct output *out, bool hold)
@@ -1125,6 +1181,7 @@ static void output_new(struct impl *impl, struct pw_impl_device *dev)
 	o = calloc(1, sizeof(*o));
 	if (o == NULL)
 		return;
+	o->id = ++impl->out_seq;
 
 	o->impl = impl;
 	o->card_dev = dev;
