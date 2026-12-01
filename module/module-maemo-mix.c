@@ -1003,7 +1003,6 @@ static void output_free(struct output *o)
 	 * back to this walk. Nothing may be reachable while it is being taken
 	 * apart. */
 	o->enumerated = false;
-	o->card_dev = NULL;
 	spa_list_remove(&o->link);
 
 	/* The current pointer goes now, not after the node destroy: destroying
@@ -1055,6 +1054,15 @@ static void output_free(struct output *o)
 		pw_impl_node_destroy(node);
 
 	output_stop(o);
+
+	/* Only now. output_stop() removes the card hook when there is a card
+	 * device to remove it from, and nulling the pointer first left the hook
+	 * linked into a live device's list when the device outlived the output --
+	 * harmless on this shutdown, where the card has already destroyed its
+	 * own hook, and a use-after-free on an unload or an embedding host where
+	 * the context and the device are still there. The output is off
+	 * impl->outputs by now, so nothing can find it in the meantime. */
+	o->card_dev = NULL;
 
 	/* Nothing may still name this output. The module's current pointer and
 	 * every stream's owner are the two that outlive a card: a stream is

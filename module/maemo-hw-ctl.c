@@ -773,18 +773,18 @@ void rt_timer_cb(struct spa_source *source)
 	 * lands later than its margin, or a raise that lands earlier than
 	 * its margin, has exposed the music for the difference. */
 	{
-		int64_t margin = vol_loadb(&out->codec.raise)
-			? vol_loadi64(&out->sink.raise_margin_ns)
-			: vol_loadi64(&out->sink.lower_margin_ns);
-		int64_t exposed = out->codec.raise
+		bool raise = vol_loadb(&out->codec.raise);
+		int64_t margin = raise ? vol_loadi64(&out->sink.raise_margin_ns)
+				       : vol_loadi64(&out->sink.lower_margin_ns);
+		int64_t exposed = raise
 			? ((int64_t) out->codec.deadline - (int64_t) now) - margin
 			: ((int64_t) now - (int64_t) out->codec.deadline) - margin;
 		if (exposed > 0)
 			pw_log_warn("EXPOSED: music at codec max for %.3f ms (%s; "
 					"late %.3f ms, guard %+.3f ms)",
 					(double) exposed / 1e6,
-					out->codec.raise ? "raise landed early"
-						       : "release landed late",
+					raise ? "raise landed early"
+					    : "release landed late",
 					(double) (now > out->codec.deadline ?
 						  now - out->codec.deadline : 0) / 1e6,
 					(double) margin / 1e6);

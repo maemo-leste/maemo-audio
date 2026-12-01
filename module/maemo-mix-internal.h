@@ -74,7 +74,9 @@ static inline void vol_storeb(bool *p, bool v)
 /* The 64-bit pair matters on a 32-bit target: a plain int64_t load is not
  * one instruction there, so a margin read on the codec thread can see the
  * low half of one value and the high half of another. The margins are the
- * only 64-bit thing that crosses this boundary today. */
+ * only 64-bit thing that crosses this boundary *by design*; the queue's own
+ * deadlines cross it too, which is the defect the queue-ownership work is
+ * about, not something a helper on one field fixes. */
 static inline int64_t vol_loadi64(const int64_t *p)
 { int64_t v; __atomic_load(p, &v, __ATOMIC_RELAXED); return v; }
 static inline void vol_storei64(int64_t *p, int64_t v)
