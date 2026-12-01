@@ -113,6 +113,12 @@ struct buffer {
 	void *datas[MAX_DATAS];
 };
 
+/* The mask has to have a bit for every plane this struct can carry, or a plane
+ * above 31 aliases onto a lower one and mixer_clear_buffers() unmaps the wrong
+ * thing. Cheap to state, and the aliasing it prevents is invisible at runtime. */
+SPA_STATIC_ASSERT(sizeof(((struct buffer *)0)->mapped) * 8 >= MAX_DATAS,
+		"the mapped mask must have a bit per data plane");
+
 struct port {
 	struct spa_list link;
 

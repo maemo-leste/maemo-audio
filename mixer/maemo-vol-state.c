@@ -39,12 +39,14 @@ void maemo_vol_state_init(struct maemo_vol_state *s)
 	atomic_store_explicit(&s->pub, pack(1.0f, false, 0), memory_order_release);
 	atomic_init(&s->aux, f2b(1.0f));
 	atomic_init(&s->arm_seq, 0u);
-	/* The triple is not atomic, the sequence above is what makes it safe to
-	 * read; it still has to start empty, because a state that was never
-	 * armed must not hand out whatever the allocator left behind. */
-	s->arm.loop = NULL;
-	s->arm.fn = NULL;
-	s->arm.data = NULL;
+	/* The triple is not atomic as a group, the sequence above is what makes it
+	 * safe to read as one; each field is atomic on its own so that reading
+	 * one concurrently with a write is a defined action rather than a data
+	 * race. It still has to start empty, because a state that was never armed
+	 * must not hand out whatever the allocator left behind. */
+	atomic_init(&s->arm.loop, NULL);
+	atomic_init(&s->arm.fn, NULL);
+	atomic_init(&s->arm.data, NULL);
 	atomic_init(&s->timing, 0);
 	atomic_init(&s->abs_data, 0u);
 	for (unsigned i = 0; i < MAEMO_ABS_PEERS; i++)
@@ -173,9 +175,14 @@ void maemo_vol_state_arm(struct maemo_vol_state *state,
 	atomic_store_explicit(&state->arm_seq, seq + 1, memory_order_relaxed);
 	atomic_thread_fence(memory_order_release);
 
-	state->arm.loop = fn != NULL ? control_loop : NULL;
-	state->arm.fn = fn;
-	state->arm.data = fn != NULL ? user_data : NULL;
+	/* Relaxed on purpose: the odd sequence value written above is what tells
+	 * a reader not to believe these three, and the even value written below
+	 * is what tells it that it has a whole pair. */
+	atomic_store_explicit(&state->arm.loop,
+			fn != NULL ? control_loop : NULL, memory_order_relaxed);
+	atomic_store_explicit(&state->arm.fn, fn, memory_order_relaxed);
+	atomic_store_explicit(&state->arm.data,
+			fn != NULL ? user_data : NULL, memory_order_relaxed);
 
 	atomic_store_explicit(&state->arm_seq, seq + 2, memory_order_release);
 }
@@ -234,9 +241,9 @@ void maemo_vol_request_codec_at(struct maemo_vol_state *state,
 				memory_order_acquire);
 		if (s1 & 1u)
 			continue;
-		fn = state->arm.fn;
-		loop = state->arm.loop;
-		data = state->arm.data;
+		fn = atomic_load_explicit(&state->arm.fn, memory_order_relaxed);
+		loop = atomic_load_explicit(&state->arm.loop, memory_order_relaxed);
+		data = atomic_load_explicit(&state->arm.data, memory_order_relaxed);
 		atomic_thread_fence(memory_order_acquire);
 		if (atomic_load_explicit(&state->arm_seq, memory_order_relaxed) != s1)
 			continue;

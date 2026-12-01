@@ -961,24 +961,34 @@ static void output_free(struct output *o)
 	 * been destroyed is still on the list until outputs_sync() gets to it
 	 * -- on_card_dev_destroy() only marks it -- so the first entry can be a
 	 * shell with no card to write to, and a mixer built on that is a codec
-	 * raise with nothing to lower it. Prefer a live output that already has
-	 * a mixer node, then any live one, and none at all if nothing is left:
-	 * the next announcement then adopts, which is the authoritative answer
+	 * raise with nothing to lower it.
+	 *
+	 * The output's own card is the liveness test. A live route.dev is
+	 * weaker evidence, not equal evidence: output_for_device() can hand the
+	 * current output a device that has no output of its own, so a stale
+	 * route pointer can belong to an output whose card is gone and is about
+	 * to be freed. So: an output with its own card and a mixer wins outright,
+	 * then an output with its own card, then an output with only a live
+	 * route and a mixer, and nothing at all if none of those exist -- the
+	 * next announcement then adopts, which is the authoritative answer
 	 * anyway. */
 	if (impl->out == o) {
-		struct output *cand = NULL, *x;
+		struct output *own = NULL, *route = NULL, *x;
 
 		spa_list_for_each(x, &impl->outputs, link) {
-			if (x->route.dev == NULL && x->card_dev == NULL)
-				continue;
-			if (x->sink.mixer != NULL) {
-				cand = x;
-				break;
+			if (x->card_dev != NULL) {
+				if (x->sink.mixer != NULL) {
+					own = x;
+					break;
+				}
+				if (own == NULL)
+					own = x;
+			} else if (x->route.dev != NULL && x->sink.mixer != NULL
+					&& route == NULL) {
+				route = x;
 			}
-			if (cand == NULL)
-				cand = x;
 		}
-		impl->out = cand;
+		impl->out = own != NULL ? own : route;
 	}
 
 	/* The node goes before anything it can reach is taken away: a mix
@@ -1342,11 +1352,16 @@ static void on_global_removed(void *data, struct pw_global *global)
 	if (!pw_global_is_type(global, PW_TYPE_INTERFACE_Node))
 		return;
 
+	/* The identity comes from the global, not from the object.
+	 * pw_global_destroy() destroys the global's resources and only then
+	 * unregisters it, and for a node the resource teardown is what frees the
+	 * node -- so by the time this callback runs the object can be a pointer
+	 * to a freed block. The global's own properties live until the global is
+	 * freed, after this callback, and the object is only ever compared here,
+	 * never dereferenced: comparing a stale pointer is meaningless at worst,
+	 * reading through it is the use-after-free. */
 	node = pw_global_get_object(global);
-	if (node == NULL)
-		return;
-
-	p = pw_impl_node_get_properties(node);
+	p = pw_global_get_properties(global);
 	if (p == NULL)
 		return;
 
@@ -1367,9 +1382,24 @@ static void on_global_removed(void *data, struct pw_global *global)
 		struct pw_global *g;
 		char id[32];
 
-		if (o->sink.mixer == NULL || o->card_dev == NULL)
+		/* Our own mixer, destroyed by someone else: pw-cli can destroy a
+		 * node, and the core destroys every node before it destroys this
+		 * module. The pointer has to go with the node, because everything
+		 * that reads it afterwards assumes a live node -- retire_mixer()
+		 * and output_free() would destroy a freed one, and
+		 * ensure_mixer_node() would believe a mixer exists and never build
+		 * the next one when the sink comes back. */
+		if (node != NULL && node == o->sink.mixer) {
+			if (o->sink.mixer != NULL) {
+				pw_log_info("mixer for %s was destroyed", o->mixer_name);
+				o->sink.mixer = NULL;
+				o->sink.bound_id = 0;
+				o->sink.hold = false;
+			}
 			continue;
-		if (node == o->sink.mixer)
+		}
+
+		if (o->sink.mixer == NULL || o->card_dev == NULL)
 			continue;
 		g = pw_impl_device_get_global(o->card_dev);
 		if (g == NULL)

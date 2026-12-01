@@ -55,6 +55,10 @@ struct maemo_port_data;
 typedef void (*maemo_vol_port_cb)(void *user_data, uint32_t peer_id,
 		struct maemo_port_data *data);
 
+/* What a mixer asks the module to do, on the module's own loop. Declared up
+ * here because the arm triple below is made of it. */
+typedef int (*maemo_vol_codec_fn)(void *user_data, uint64_t deadline_ns, bool raise);
+
 struct maemo_vol_state {
 	/* The way back to the module that owns this state. The codec thread,
 	 * the control it writes and the deadline it meets belong to one
@@ -70,9 +74,16 @@ struct maemo_vol_state {
 	 * believes the triple only if both readings are even and equal. */
 	_Atomic uint32_t arm_seq;
 	struct {
-		struct spa_loop *loop;
-		int (*fn)(void *user_data, uint64_t deadline_ns, bool raise);
-		void *data;
+		/* Atomic, not plain: the sequence above groups the three and
+		 * says when a read of them is a whole arm rather than a mixture,
+		 * but it cannot make a plain concurrent access well-defined. Two
+		 * threads touching a non-atomic field is a data race in C11 even
+		 * when the sequence catches the tear, so the fields themselves are
+		 * atomic and the ordering between them is left to the sequence --
+		 * which is why every access below is relaxed. */
+		_Atomic(struct spa_loop *) loop;
+		_Atomic(maemo_vol_codec_fn) fn;
+		_Atomic(void *) data;
 	} arm;
 
 	/* Who to tell when a mix port learns its peer, or stops having one.
@@ -228,8 +239,6 @@ struct maemo_vol_request {
 	int (*fn)(void *user_data, uint64_t deadline_ns, bool raise);
 	void *data;
 };
-
-typedef int (*maemo_vol_codec_fn)(void *user_data, uint64_t deadline_ns, bool raise);
 
 
 /** Arm one state, which is to say one output: the request from a mixer
