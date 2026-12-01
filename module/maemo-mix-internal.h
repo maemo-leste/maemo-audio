@@ -517,8 +517,10 @@ struct impl {
 
 	bool debug;
 
-	/* One output for now. The enumeration work turns this into a list,
-	 * one per audio device, and nothing else changes. */
+	/* The current output: the one the slider, the announcements and the
+	 * route belong to now. Every card with a sink has an output of its
+	 * own on `outputs`; this pointer is not the list, and it is NULL
+	 * until a card exists and again when the current card goes. */
 	struct output *out;		/* the current output, NULL until a card
 				 * exists, every per-output entry point has to
 				 * survive that */

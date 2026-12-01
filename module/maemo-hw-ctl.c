@@ -708,8 +708,12 @@ int rt_timer_ensure(struct output *out)
 	 * threads and two queues, and a callback that resolves "the current
 	 * one" writes whichever card became current in between. */
 	out->codec.timer.data = out;
-	if (spa_loop_add_source(out->codec.loop, &out->codec.timer) < 0)
+	if (spa_loop_add_source(out->codec.loop, &out->codec.timer) < 0) {
 		pw_log_warn("rt control: could not add the timer to the codec loop");
+		close(out->codec.timer.fd);
+		out->codec.timer_added = false;
+		return -EIO;
+	}
 	out->codec.timer_added = true;
 	return 0;
 }
@@ -955,6 +959,8 @@ int codec_request(void *user_data, uint64_t deadline_ns, bool raise)
 		 * conservative failure: the newest one reflects what the
 		 * user is doing now. */
 		pw_log_warn("codec queue full (%u); dropping the oldest", out->codec.hwq_len);
+		memmove(&out->codec.hwq[0], &out->codec.hwq[1],
+				(out->codec.hwq_len - 1) * sizeof(out->codec.hwq[0]));
 		out->codec.hwq_len--;
 	}
 

@@ -37,8 +37,11 @@ void maemo_vol_state_init(struct maemo_vol_state *s)
 	 * nothing playing, and it must be a value the module then changes
 	 * rather than a blank someone has to remember to fill in. */
 	atomic_store_explicit(&s->pub, pack(1.0f, false, 0), memory_order_release);
-	atomic_init(&s->observed, pack(1.0f, false, 0));
 	atomic_init(&s->aux, f2b(1.0f));
+	atomic_init(&s->timing, 0);
+	atomic_init(&s->abs_data, 0u);
+	for (unsigned i = 0; i < MAEMO_ABS_PEERS; i++)
+		atomic_init(&s->abs_peers[i], 0u);
 }
 
 void maemo_vol_state_set_aux(struct maemo_vol_state *s, float g)
@@ -115,11 +118,6 @@ bool maemo_vol_state_abs_peer_has(const struct maemo_vol_state *s, uint32_t peer
 	return false;
 }
 
-void maemo_vol_state_set_hold(struct maemo_vol_state *s, bool hold)
-{
-	atomic_store_explicit(&s->hold, hold ? 1u : 0u, memory_order_release);
-}
-
 void maemo_vol_state_publish(struct maemo_vol_state *s, float duck, bool abs_active)
 {
 	uint64_t old = atomic_load_explicit(&s->pub, memory_order_relaxed);
@@ -132,27 +130,6 @@ void maemo_vol_state_publish(struct maemo_vol_state *s, float duck, bool abs_act
 uint64_t maemo_vol_state_load(const struct maemo_vol_state *s)
 {
 	return atomic_load_explicit(&s->pub, memory_order_acquire);
-}
-
-bool maemo_vol_state_edge(struct maemo_vol_state *s, uint64_t *pub,
-		bool *now_abs, bool *was_abs)
-{
-	uint64_t cur = atomic_load_explicit(&s->pub, memory_order_acquire);
-	uint64_t seen = atomic_load_explicit(&s->observed, memory_order_relaxed);
-
-	if (cur == seen)
-		return false;
-	/* Only the winner of this exchange reports the edge. The loser
-	 * returns false with the current word still available for the gain
-	 * path, which is not a transition and must be seen by everyone. */
-	if (!atomic_compare_exchange_strong_explicit(&s->observed, &seen, cur,
-			memory_order_relaxed, memory_order_relaxed))
-		return false;
-
-	*pub = cur;
-	*now_abs = maemo_vol_state_abs_active(cur);
-	*was_abs = maemo_vol_state_abs_active(seen);
-	return *now_abs != *was_abs;
 }
 
 float maemo_vol_state_duck(uint64_t pub)
@@ -168,11 +145,6 @@ bool maemo_vol_state_abs_active(uint64_t pub)
 	return (pub & (1u << 31)) != 0;
 }
 
-uint32_t maemo_vol_state_generation(uint64_t pub)
-{
-	return (uint32_t) (pub & MAEMO_VOL_GEN_MASK);
-}
-
 /* ---- the codec request ---- */
 
 void maemo_vol_state_arm(struct maemo_vol_state *state,
@@ -181,9 +153,23 @@ void maemo_vol_state_arm(struct maemo_vol_state *state,
 {
 	if (state == NULL)
 		return;
-	state->arm_loop = control_loop;
-	state->arm_fn = fn;
+	/* Three plain fields read by a data loop that can run at any moment,
+	 * so the order is the protocol: the loop and the user data go in
+	 * first, the function last. A reader that sees a function has
+	 * therefore also seen what it belongs to; a reader that sees none
+	 * refuses the request, which is the same answer as not being armed
+	 * yet. Clearing goes the other way -- function first -- so nobody can
+	 * pick up a live function with a stale pair. */
+	if (fn == NULL) {
+		state->arm_fn = NULL;
+		state->arm_loop = NULL;
+		state->arm_data = NULL;
+		return;
+	}
 	state->arm_data = user_data;
+	state->arm_loop = control_loop;
+	atomic_thread_fence(memory_order_release);
+	state->arm_fn = fn;
 }
 
 /* Runs on the control loop. All it does is hand the pair to the module: the
@@ -215,9 +201,14 @@ void maemo_vol_request_codec_at(struct maemo_vol_state *state,
 {
 	struct maemo_vol_request r;
 	struct timespec ts;
-	struct spa_loop *loop = state ? state->arm_loop : NULL;
-	int (*fn)(void *, uint64_t, bool) = state ? state->arm_fn : NULL;
+	struct spa_loop *loop;
+	int (*fn)(void *, uint64_t, bool);
 
+	if (state == NULL)
+		return;
+	fn = state->arm_fn;
+	atomic_thread_fence(memory_order_acquire);
+	loop = state->arm_loop;
 	if (loop == NULL || fn == NULL)
 		return;
 
@@ -240,12 +231,6 @@ void maemo_vol_request_codec_at(struct maemo_vol_state *state,
 	/* Copied by value into the invoke queue: nothing is allocated on the
 	 * data loop and nothing has to outlive the call. */
 	spa_loop_invoke(loop, arm_invoke, 0, &r, sizeof(r), false, NULL);
-}
-
-void maemo_vol_request_codec(struct maemo_vol_state *state, bool raise,
-		uint64_t delay_frames, uint32_t rate)
-{
-	maemo_vol_request_codec_at(state, raise, delay_frames, rate, 0);
 }
 
 /* ---- per-port data ---- */

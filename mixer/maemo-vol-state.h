@@ -79,28 +79,6 @@ struct maemo_vol_state {
 	 * SIGBUS waiting for a layout change rather than a bug in the code. */
 	_Atomic uint64_t pub __attribute__((aligned(8)));
 
-	/* Raised while a codec change is owed, so the mixer node can hold its
-	 * graph up and be certain of a cycle in which to arm it. Separate from
-	 * the published word because it is not part of the pair that must be
-	 * seen together: it says "somebody still needs me", nothing more.
-	 *
-	 * Without this an absolute stream can be the last thing keeping the
-	 * graph alive, and its stop both triggers the release and removes the
-	 * cycle that would have armed it -- the codec is left at MAX with
-	 * nobody left to lower it. */
-	_Atomic uint32_t hold __attribute__((aligned(8)));
-
-	/* The last word some mixer instance acted on. Shared, because the
-	 * sink and every mix handle observe the same publication and only
-	 * one of them should treat it as a transition: five instances each
-	 * arming a codec write for one event is five queue entries for one
-	 * decision. Whoever wins the compare-exchange arms; the others see
-	 * no edge. That is exclusivity from the state rather than from a
-	 * role test, so it does not depend on knowing which node is the
-	 * sink -- and if two instances on different data loops ever both
-	 * win, the queue collapses the duplicate the way it already does. */
-	_Atomic uint64_t observed __attribute__((aligned(8)));
-
 	/* The mixer's timing numbers, so a decision made on the main loop
 	 * can state when the hardware write should land. */
 	_Atomic uint64_t timing __attribute__((aligned(8)));
@@ -146,11 +124,6 @@ MAEMO_EXPORT void maemo_vol_state_init(struct maemo_vol_state *s);
 /* Module side. */
 MAEMO_EXPORT void maemo_vol_state_publish(struct maemo_vol_state *s, float duck, bool abs_active);
 
-/* The graph hold. The module raises it when it decides a codec change is due
- * and lowers it once the write has landed; the mixer reads it to decide
- * whether to ask for a cycle. Both sides only ever set it to a state they
- * know they need, so a lost clear is a node that keeps running, not a codec
- * stuck at MAX -- the conservative direction. */
 /* The cycle's absolute data. A mix handle raises it when an absolute port
  * contributed; the sink takes it, which reads and clears in one step so the
  * next cycle starts clean even if the sink skipped a cycle. */
@@ -166,17 +139,10 @@ MAEMO_EXPORT void maemo_vol_state_abs_peer_remove(struct maemo_vol_state *s,
 MAEMO_EXPORT bool maemo_vol_state_abs_peer_has(const struct maemo_vol_state *s,
 		uint32_t peer_id);
 
-MAEMO_EXPORT void maemo_vol_state_set_hold(struct maemo_vol_state *s, bool hold);
-MAEMO_EXPORT 
+MAEMO_EXPORT
 /* Mixer side: the raw word, decoded with the helpers below. */
 uint64_t maemo_vol_state_load(const struct maemo_vol_state *s);
 
-/* Consume the edge. Returns true and fills *pub and *was_abs when the
- * published word has changed since anyone last consumed it; *now_abs tells
- * which way it went. Safe to call from every mixer instance: at most one
- * sees the transition. */
-bool maemo_vol_state_edge(struct maemo_vol_state *s, uint64_t *pub,
-		bool *now_abs, bool *was_abs);
 
 /* The private gain. Defaults to unity; the module sets it, the sink node
  * multiplies it into its output. */
@@ -185,7 +151,6 @@ MAEMO_EXPORT float maemo_vol_state_aux(const struct maemo_vol_state *s);
 
 float maemo_vol_state_duck(uint64_t pub);
 bool maemo_vol_state_abs_active(uint64_t pub);
-uint32_t maemo_vol_state_generation(uint64_t pub);
 
 /* ---- per-port data, refcounted ----
  *
@@ -264,17 +229,13 @@ MAEMO_EXPORT void maemo_vol_state_arm(struct maemo_vol_state *state,
 		struct spa_loop *control_loop, maemo_vol_codec_fn fn,
 		void *user_data);
 
-void maemo_vol_request_codec(struct maemo_vol_state *state, bool raise,
-		uint64_t delay_frames, uint32_t rate);
-
 /** Arm against someone else's clock.
  *
- * Same as maemo_vol_request_codec() except that the distance is added to
- * base_ns rather than to the instant this call happens to run. Used when
- * the distance came from a hardware read: the driver measured it at the
- * hardware's own timestamp, and adding a clock reading taken later in the
- * cycle would sum two different instants. base_ns == 0 means "now", i.e.
- * the plain form. */
+ * The distance is added to base_ns, the instant a hardware read reported,
+ * rather than to the instant this call happens to run: the driver measured
+ * the distance at the hardware's own timestamp, and adding a clock reading
+ * taken later in the cycle would sum two different instants. base_ns == 0
+ * means "now", which is the plain form of the request. */
 void maemo_vol_request_codec_at(struct maemo_vol_state *state,
 		bool raise, uint64_t delay_frames, uint32_t rate,
 		uint64_t base_ns);
@@ -285,8 +246,6 @@ void maemo_vol_request_codec_at(struct maemo_vol_state *state,
  * sees a torn pair. */
 void maemo_vol_state_publish_timing(struct maemo_vol_state *st,
 		uint64_t delay_frames, uint32_t rate);
-void maemo_vol_state_timing(const struct maemo_vol_state *st,
-		uint64_t *delay_frames, uint32_t *rate);
 
 
 /* Mixer side: what the factory hands to each node it creates. */

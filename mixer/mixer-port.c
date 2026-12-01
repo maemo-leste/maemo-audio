@@ -51,7 +51,7 @@ int mixer_node_add_port(void *object, enum spa_direction direction, uint32_t por
 	spa_return_val_if_fail(CHECK_FREE_IN_PORT(this, direction, port_id), -EINVAL);
 
 	if ((port = mixer_port_alloc(this)) == NULL)
-		return -errno;
+		return -ENOMEM;
 
 	port->direction = direction;
 	port->id = port_id;
@@ -118,6 +118,12 @@ mixer_node_remove_port(void *object, enum spa_direction direction, uint32_t port
 		maemo_port_data_unref(port->vol);
 		port->vol = NULL;
 	}
+
+	/* The core normally unwires IO and unsets the format before it
+	 * removes a port, but a node should not have to depend on that: a
+	 * mapping left behind when the struct is wiped is a mapping nobody
+	 * can unmap again. */
+	mixer_clear_buffers(this, port);
 
 	spa_memzero(port, sizeof(struct port));
 	spa_list_append(&this->free_list, &port->link);
@@ -469,6 +475,11 @@ mixer_port_use_buffers(void *object,
 		b->id = i;
 		b->h = spa_buffer_find_meta_data(buffers[i], SPA_META_Header, sizeof(*b->h));
 		b->buf = *buffers[i];
+		/* Counted before the mappings, not after: the error path calls
+		 * mixer_clear_buffers(), which walks n_buffers, so a failure on
+		 * the second data of this buffer would otherwise leave the first
+		 * mapping made for it unmapped by nobody and uncounted. */
+		port->n_buffers = i + 1;
 
 		for (j = 0; j < n_datas; j++) {
 			void *data = d[j].data;
@@ -505,7 +516,6 @@ mixer_port_use_buffers(void *object,
 		if (direction == SPA_DIRECTION_OUTPUT)
 			mixer_queue_buffer(this, port, b);
 
-		port->n_buffers++;
 		spa_log_debug(this->log, "%p: port %d:%d buffer:%d n_data:%d data:%p maxsize:%d",
 				this, direction, port_id, i,
 				buffers[i]->n_datas, d[0].data, d[0].maxsize);

@@ -177,10 +177,19 @@ static int mixer_node_set_param(void *object, uint32_t id, uint32_t flags,
 	 * as a chain, everything queued behind it -- including the
 	 * default-node selection -- never ran either. */
 	if (id == SPA_PARAM_Format && this->sink_channels > 0) {
-		struct spa_audio_info_raw info;
+		struct spa_audio_info_raw info = { 0 };
 		if (spa_format_audio_raw_parse(param, &info) < 0) {
 			spa_log_error(this->log, "%p: sink got a format it cannot "
 					"carry: not raw audio", this);
+			return -EINVAL;
+		}
+		if (info.channels == 0) {
+			/* The parse only writes what the pod carries, so a
+			 * Format with no channels leaves this zero, and storing
+			 * it would silently turn the sink instance into a
+			 * mix-handle role: sink_channels is the role test. */
+			spa_log_error(this->log, "%p: sink format carries no channels",
+					this);
 			return -EINVAL;
 		}
 		if (info.channels > this->sink_channels) {

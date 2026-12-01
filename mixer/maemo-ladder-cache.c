@@ -33,10 +33,16 @@ struct maemo_ladder_cache {
 double *maemo_vol_parse_cb_csv(const char *csv, unsigned *count)
 {
 	unsigned cap = 16, n = 0;
-	double *v = malloc(cap * sizeof(*v));
+	double *v;
 	const char *p = csv;
 
-	if (v == NULL || csv == NULL)
+	if (count != NULL)
+		*count = 0;
+	if (csv == NULL)
+		return NULL;
+
+	v = malloc(cap * sizeof(*v));
+	if (v == NULL)
 		return NULL;
 
 	while (*p != '\0') {
@@ -58,7 +64,11 @@ double *maemo_vol_parse_cb_csv(const char *csv, unsigned *count)
 			p++;
 			continue;
 		}
-		if (errno == ERANGE) {
+		if (errno == ERANGE || !isfinite(d)) {
+			/* strtod reports overflow as ERANGE but parses the
+			 * text "nan" and "inf" cleanly, and a non-finite rung
+			 * compares equal to everything, so the map it builds
+			 * produces NaN at every step. Skip the entry. */
 			p = end;
 			continue;
 		}
@@ -155,18 +165,20 @@ maemo_ladder_cache_get(struct maemo_ladder_cache *c, const char *csv)
 
 	e = calloc(1, sizeof(*e));
 	if (e == NULL) {
-		/* Out of memory for the index. Hand back the map rather
-		 * than dropping it, but it will be rebuilt next time --
-		 * correctness over caching under pressure. */
-		c->parses++;
-		return map;
+		/* The caller borrows maps from the cache and must not free
+		 * them, so a map the cache cannot keep must be freed here or
+		 * it is lost: every caller would rebuild it and leak the
+		 * copy it was handed. NULL is a parse failure to them, which
+		 * is the honest answer under memory pressure. */
+		maemo_vol_map_free(map);
+		return NULL;
 	}
 
 	e->csv = strdup(csv);
 	if (e->csv == NULL) {
 		free(e);
-		c->parses++;
-		return map;
+		maemo_vol_map_free(map);
+		return NULL;
 	}
 	e->map = map;
 

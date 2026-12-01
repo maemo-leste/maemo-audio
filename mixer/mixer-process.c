@@ -178,7 +178,8 @@ mixer_process_output(struct impl *this, struct port *outport,
 	const float gain = maemo_swstep_apply(&this->swstep, node_gain(this, chan),
 			swclk ? swclk->position : 0,
 			swclk ? (uint64_t) (swclk->delay > 0 ? swclk->delay : 0) : 0,
-			swclk ? swclk->rate.denom : 0);
+			swclk ? (uint32_t) (swclk->rate.denom ?
+				swclk->rate.num / swclk->rate.denom : 0) : 0);
 
 	/* Log the ones that are not unity: the question is not how often
 	 * the volume op runs (it always runs) but how many instances end
@@ -341,16 +342,22 @@ mixer_process_output(struct impl *this, struct port *outport,
 int mixer_node_process(void *object)
 {
 	struct impl *this = object;
-	uint32_t cycle = this->position->clock.cycle & 1;
+	uint32_t cycle;
 	uint32_t i;
 	int res;
 	/* Needed on both sides of the output loop: the word is read before it,
 	 * the deadline is computed after it. */
-	const struct spa_io_clock *c = &this->position->clock;
-	uint32_t rate = (uint32_t) (c->rate.denom ?
-		c->rate.num / c->rate.denom : 0);
+	const struct spa_io_clock *c;
+	uint32_t rate;
 
 	spa_return_val_if_fail(this != NULL, -EINVAL);
+	/* Both the cycle and the clock come out of the position io, which the
+	 * core has not necessarily set by the first process call. */
+	if (this->position == NULL)
+		return SPA_STATUS_HAVE_DATA;
+	c = &this->position->clock;
+	cycle = c->cycle & 1;
+	rate = (uint32_t) (c->rate.denom ? c->rate.num / c->rate.denom : 0);
 
 	/* Every output port is produced from the same quantum.  Returning
 	 * early on the first one would leave the others with no data for
