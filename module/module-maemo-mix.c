@@ -1976,35 +1976,35 @@ static void on_module_destroy(void *data)
 	 * loop, a timer, an ALSA handle and hooks of its own, and impl is
 	 * freed below while they could still be running.
 	 *
-	 * Stopped, not freed. What must not survive is anything that runs: the
-	 * codec thread, its loop and timer, the ALSA handle, and the arm that
-	 * could call back into the module. The output shell itself is left, and
-	 * that is not laziness: freeing outputs from here was tried and died in
-	 * remove_segment_owner and in remove_node_from_graph with a NULL data
-	 * loop, because the mixer node is torn down on the core's schedule and
-	 * not ours. A leaked shell at unload against a crash at every shutdown
-	 * is the trade, and it is a small one -- one shell per card, once.
+	 * Stopped and freed. Freeing the shell rather than leaking it is only
+	 * possible because on_global_removed() clears sink.mixer when the mixer
+	 * node goes away: the core destroys every node before it destroys this
+	 * module, so an output that still held its mixer here would be holding a
+	 * freed node and output_free() -> retire_mixer() would destroy it a
+	 * second time, which is what used to die in remove_segment_owner. The
+	 * dangling pointer was the whole problem; with it cleared nothing in the
+	 * shell points at a dead object, and the shells go with the impl instead
+	 * of one leaking per card.
 	 *
-	 * Worth stating because it decides what the unload hazard is: the native
-	 * protocol has no unload op, so a module loaded from the config is never
-	 * destroyed by a client (pw-cli's unload-module only destroys a module
-	 * its own session loaded), and this function therefore runs from the
-	 * context's teardown, where every node is already gone and nothing can
-	 * invoke into the codec loop any more. That is also why unload-then-reload
-	 * is not a supported operation to begin with: the mixer nodes keep their
-	 * names, and a restart of the daemon is what a config change needs.
+	 * This also decides what the unload hazard is: the native protocol has no
+	 * unload op, so a module loaded from the config is never destroyed by a
+	 * client (pw-cli's unload-module only destroys a module its own session
+	 * loaded), and this function therefore runs from the context's teardown,
+	 * where every node is already gone and nothing can invoke into the codec
+	 * loop any more. That is also why unload-then-reload is not a supported
+	 * operation to begin with: the mixer nodes keep their names, and a
+	 * restart of the daemon is what a config change needs.
 	 */
 	spa_list_for_each_safe(o, on, &impl->outputs, link) {
-		/* The mixer node outlives this, and its input ports carry
-		 * watches that reach back into this output: a port configured
-		 * after the module is gone would hand the mixer a freed state
-		 * and refresh latency through a freed context. The device
-		 * hooks are removed here too, by output_stop(), because at
-		 * unload the devices are normally still alive. */
+		/* The port watches go first: the mixer's input ports carry watches
+		 * that reach back into this output, and a port configured after the
+		 * module is gone would hand the mixer a freed state and refresh
+		 * latency through a freed context. The device hooks are removed by
+		 * output_stop(), and output_free() unlinks the shell itself. */
 		maemo_route_port_watches_clear(o);
 		mixer_hold_property(o, false);
 		output_stop(o);
-		o->impl = NULL;
+		output_free(o);
 	}
 
 	spa_list_for_each_safe(st, stn, &impl->streams, link) {
