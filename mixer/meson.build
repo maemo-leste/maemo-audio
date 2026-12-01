@@ -104,3 +104,11 @@ test('ladder-cache', executable('test-ladder-cache',
   ['tests/test-ladder-cache.c', 'maemo-ladder-cache.c', 'maemo-vol-map.c'],
   dependencies: [spa_dep, math_dep],
   include_directories: [mixer_inc, include_directories('tests')]))
+
+# The arm triple is written by the main loop and read by a mix thread that may
+# not wait, so the reader either proves the read stable or refuses it. This is
+# the only place that claim is checked rather than asserted in a comment.
+test('arm-seqlock', executable('test-arm-seqlock',
+  ['tests/test-arm-seqlock.c', 'maemo-vol-state.c'],
+  dependencies: [spa_dep, math_dep, dependency('threads')],
+  include_directories: [mixer_inc, include_directories('tests')]))

@@ -39,6 +39,12 @@ void maemo_vol_state_init(struct maemo_vol_state *s)
 	atomic_store_explicit(&s->pub, pack(1.0f, false, 0), memory_order_release);
 	atomic_init(&s->aux, f2b(1.0f));
 	atomic_init(&s->arm_seq, 0u);
+	/* The triple is not atomic, the sequence above is what makes it safe to
+	 * read; it still has to start empty, because a state that was never
+	 * armed must not hand out whatever the allocator left behind. */
+	s->arm.loop = NULL;
+	s->arm.fn = NULL;
+	s->arm.data = NULL;
 	atomic_init(&s->timing, 0);
 	atomic_init(&s->abs_data, 0u);
 	for (unsigned i = 0; i < MAEMO_ABS_PEERS; i++)
@@ -207,6 +213,7 @@ void maemo_vol_request_codec_at(struct maemo_vol_state *state,
 	int (*fn)(void *, uint64_t, bool) = NULL;
 	void *data = NULL;
 	unsigned tries;
+	bool stable = false;
 
 	if (state == NULL)
 		return;
@@ -214,7 +221,14 @@ void maemo_vol_request_codec_at(struct maemo_vol_state *state,
 	/* Seqlock read. A writer is rare and short, so a handful of retries is
 	 * enough to say "not now" without ever waiting on it: an unarmed
 	 * request is the same answer as a request that missed the window, the
-	 * next cycle arms again. */
+	 * next cycle arms again.
+	 *
+	 * What the loop may believe is only what it proved stable: a triple
+	 * read between two unequal sequence values can be any mixture of the
+	 * old and the new arm, and the mixture that hurts is a live function
+	 * with a NULL data pointer, which is a codec request aimed at no
+	 * output. So the stability is recorded and the triple is refused
+	 * unless some try ended in the break. */
 	for (tries = 0; tries < 8; tries++) {
 		uint32_t s1 = atomic_load_explicit(&state->arm_seq,
 				memory_order_acquire);
@@ -226,9 +240,10 @@ void maemo_vol_request_codec_at(struct maemo_vol_state *state,
 		atomic_thread_fence(memory_order_acquire);
 		if (atomic_load_explicit(&state->arm_seq, memory_order_relaxed) != s1)
 			continue;
+		stable = true;
 		break;
 	}
-	if (loop == NULL || fn == NULL)
+	if (!stable || loop == NULL || fn == NULL || data == NULL)
 		return;
 
 	if (base_ns == 0)

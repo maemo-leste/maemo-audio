@@ -955,10 +955,31 @@ static void output_free(struct output *o)
 	 * arrive there, and an announcement that cannot find this output falls
 	 * back to impl->out and would build a mixer on an output that is being
 	 * taken apart. If another card is still here the slider belongs to it
-	 * now, which is also the promotion nothing else does. */
-	if (impl->out == o)
-		impl->out = spa_list_is_empty(&impl->outputs) ? NULL :
-			spa_list_first(&impl->outputs, struct output, link);
+	 * now, which is also the promotion nothing else does.
+	 *
+	 * Which one is not a matter of list order. An output whose device has
+	 * been destroyed is still on the list until outputs_sync() gets to it
+	 * -- on_card_dev_destroy() only marks it -- so the first entry can be a
+	 * shell with no card to write to, and a mixer built on that is a codec
+	 * raise with nothing to lower it. Prefer a live output that already has
+	 * a mixer node, then any live one, and none at all if nothing is left:
+	 * the next announcement then adopts, which is the authoritative answer
+	 * anyway. */
+	if (impl->out == o) {
+		struct output *cand = NULL, *x;
+
+		spa_list_for_each(x, &impl->outputs, link) {
+			if (x->route.dev == NULL && x->card_dev == NULL)
+				continue;
+			if (x->sink.mixer != NULL) {
+				cand = x;
+				break;
+			}
+			if (cand == NULL)
+				cand = x;
+		}
+		impl->out = cand;
+	}
 
 	/* The node goes before anything it can reach is taken away: a mix
 	 * handle still running holds a pointer to this output's state, so the
@@ -1686,6 +1707,18 @@ static void stream_apply(struct stream *st)
 static void peer_add(struct output *out, uint32_t peer_id,
 		struct maemo_port_data *data)
 {
+	unsigned int i;
+
+	/* The same port of the same mixer instance announcing itself again is
+	 * the same fact twice, and holding it twice fills the table with copies
+	 * until a genuinely new stream is refused and never recognised as
+	 * absolute. Distinct objects for one peer id stay distinct entries --
+	 * see peer_drop(), which is why this cannot simply key on peer id. */
+	for (i = 0; i < out->n_peers; i++) {
+		if (out->peers[i].peer_id == peer_id && out->peers[i].data == data)
+			return;
+	}
+
 	if (out->n_peers >= PEERS) {
 		pw_log_warn("peer table full (%u); a stream will not be "
 				"recognised as absolute", out->n_peers);
@@ -1913,13 +1946,24 @@ static void on_module_destroy(void *data)
 	 * loop, a timer, an ALSA handle and hooks of its own, and impl is
 	 * freed below while they could still be running.
 	 *
-	 * Stopped, not freed. The mixer node outlives this function -- the
-	 * core tears globals down in its own order, and a node destroyed from
-	 * here while it is the graph driver dies in remove_segment_owner --
-	 * and a mix handle holds a pointer into the output's state, so the
-	 * output cannot go before its node does. What must not survive is
-	 * anything that runs: the codec thread, its loop and timer, the ALSA
-	 * handle, and the arm that could call back into the module. */
+	 * Stopped, not freed. What must not survive is anything that runs: the
+	 * codec thread, its loop and timer, the ALSA handle, and the arm that
+	 * could call back into the module. The output shell itself is left, and
+	 * that is not laziness: freeing outputs from here was tried and died in
+	 * remove_segment_owner and in remove_node_from_graph with a NULL data
+	 * loop, because the mixer node is torn down on the core's schedule and
+	 * not ours. A leaked shell at unload against a crash at every shutdown
+	 * is the trade, and it is a small one -- one shell per card, once.
+	 *
+	 * Worth stating because it decides what the unload hazard is: the native
+	 * protocol has no unload op, so a module loaded from the config is never
+	 * destroyed by a client (pw-cli's unload-module only destroys a module
+	 * its own session loaded), and this function therefore runs from the
+	 * context's teardown, where every node is already gone and nothing can
+	 * invoke into the codec loop any more. That is also why unload-then-reload
+	 * is not a supported operation to begin with: the mixer nodes keep their
+	 * names, and a restart of the daemon is what a config change needs.
+	 */
 	spa_list_for_each_safe(o, on, &impl->outputs, link) {
 		/* The mixer node outlives this, and its input ports carry
 		 * watches that reach back into this output: a port configured
