@@ -151,8 +151,6 @@ static void ensure_mixer_node(struct output *o);
  * `save` asks WirePlumber to persist it against the device, which is what
  * makes the handset come back at the level the user left it on rather
  * than at the compiled-in default. */
-static void stream_add(struct impl *impl, struct pw_impl_node *node);
-
 struct stream {
 	struct spa_list link;	/* on impl->streams */
 	struct impl *impl;
@@ -171,7 +169,7 @@ struct stream {
 };
 
 static void stream_apply(struct stream *st);
-
+static void stream_add(struct impl *impl, struct pw_impl_node *node);
 static void port_published(void *user_data, uint32_t peer_id,
 		struct maemo_port_data *data);
 static struct stream *stream_for_peer(struct impl *impl, uint32_t peer_id);
@@ -237,7 +235,8 @@ static void publish_target_on(struct impl *impl, struct pw_impl_node *node)
 	long want;
 	float amp;
 
-	if (node == NULL || impl->out->map == NULL || impl->slider_step < 0)
+	if (node == NULL || impl->out == NULL || impl->out->map == NULL ||
+	    impl->slider_step < 0)
 		return;
 
 	amp = maemo_vol_map_virtual(impl->out->map, (unsigned) impl->slider_step);
@@ -354,13 +353,15 @@ static int on_app_md_property(void *data, uint32_t subject,
 	if (impl->debug)
 		pw_log_info("the user asked for %s on subject %u", value, subject);
 
-	if (subject != impl->out->sink.bound_id)
-		pw_log_debug("target from subject=%u (mixer=%u) -- applied "
+	if (impl->out == NULL || subject != impl->out->sink.bound_id)
+		pw_log_debug("target from subject=%u (mixer=%s) -- applied "
 				"anyway; one user volume",
-				subject, impl->out->sink.bound_id);
+				subject, impl->out ? "none" : "none");
 
 	free(impl->app_target);
-	impl->app_target = strdup(value);
+	impl->app_target = value != NULL ? strdup(value) : NULL;
+	if (value != NULL && impl->app_target == NULL)
+		pw_log_error("out of memory remembering the level the user asked for");
 	{
 		struct output *o = output_for_node(impl, subject);
 
@@ -573,7 +574,6 @@ void hold_update_async(struct output *out)
 void hold_update(struct output *out)
 {
 	bool hold = out->n_running > 0 || out->sink.owe_release;
-	maemo_vol_state_set_hold(&out->vstate, hold);
 	mixer_hold_property(out, hold);
 }
 
@@ -872,19 +872,97 @@ static int card_walk_cb(void *data, struct pw_global *global)
 	return 0;
 }
 
+/* Stop everything that can come back through a callback once this output is
+ * gone, in the order that makes each of them impossible afterwards.
+ *
+ * The mixer asks first, because an arm or a publish naming a freed output is
+ * a callback into memory nobody owns. Then the thread that writes the codec,
+ * which needs its loop and its timer gone only after it has joined, then the
+ * ALSA handle it writes through, then the hooks that name a device and a
+ * route dying with the output, then the port references the mixer handed us.
+ */
+static void output_stop(struct output *o)
+{
+	struct impl *impl = o->impl;
+
+	maemo_vol_state_arm(&o->vstate, NULL, NULL, NULL);
+	maemo_vol_state_attach(&o->vstate, NULL, NULL);
+
+	if (o->codec.thr) {
+		o->codec.running = false;
+		spa_loop_invoke(o->codec.loop, rt_wake_cb, 0, NULL, 0, false, o);
+		spa_thread_utils_join(o->codec.tu, o->codec.thr, NULL);
+		o->codec.thr = NULL;
+	}
+	if (o->codec.pwloop) {
+		if (o->codec.timer_added) {
+			pw_loop_lock(o->codec.pwloop);
+			spa_loop_remove_source(o->codec.loop, &o->codec.timer);
+			pw_loop_unlock(o->codec.pwloop);
+			close(o->codec.timer.fd);
+			o->codec.timer_added = false;
+		}
+		pw_loop_destroy(o->codec.pwloop);
+		o->codec.pwloop = NULL;
+		o->codec.loop = NULL;
+	}
+	if (o->codec.hw_timer) {
+		pw_loop_destroy_source(pw_context_get_main_loop(impl->ctx),
+				o->codec.hw_timer);
+		o->codec.hw_timer = NULL;
+	}
+	rt_ctl_close(o);
+
+	/* The two device hooks are not removed here: each is removed by the
+	 * destroy event of the device it belongs to, which is the only moment
+	 * the list head it writes back to is certainly alive. */
+
+	while (o->n_peers > 0) {
+		o->n_peers--;
+		maemo_port_data_unref(o->peers[o->n_peers].data);
+		o->peers[o->n_peers].peer_id = 0;
+	}
+}
+
 static void output_free(struct output *o)
 {
+	struct impl *impl = o->impl;
+	struct stream *st;
 	struct pw_impl_node *node = o->sink.mixer;
 
-	/* Same reason as retire_mixer: the destroy re-enters the global
-	 * handlers, and a pointer left set behind is a second destroy. */
+	/* Off the list before anything that can call back. Destroying the mixer
+	 * node re-enters the global handlers, and one of them can announce a
+	 * route, and an announcement reconciles the outputs -- which would find
+	 * this one still linked, free it, and hand the half-torn-down shell
+	 * back to this walk. Nothing may be reachable while it is being taken
+	 * apart. */
+	o->enumerated = false;
+	o->card_dev = NULL;
+	spa_list_remove(&o->link);
+
+	/* The node goes before anything it can reach is taken away: a mix
+	 * handle still running holds a pointer to this output's state, so the
+	 * node has to be gone before the thread, the loop and the state are. */
 	o->sink.mixer = NULL;
 	if (node != NULL)
 		pw_impl_node_destroy(node);
+
+	output_stop(o);
+
+	/* Nothing may still name this output. The module's current pointer and
+	 * every stream's owner are the two that outlive a card: a stream is
+	 * destroyed when its node goes, which is not when the card goes, and
+	 * the module dereferences its current output from half its handlers. */
+	spa_list_for_each(st, &impl->streams, link)
+		if (st->out == o)
+			st->out = NULL;
+	if (impl->out == o)
+		impl->out = NULL;
+
+
 	maemo_route_port_watches_clear(o);
 	if (o->ladder_cache != NULL)
 		maemo_ladder_cache_free(o->ladder_cache);
-	spa_list_remove(&o->link);
 	pw_log_info("output for %s gone", o->sink.mixer_name);
 	free(o);
 }
@@ -1063,9 +1141,11 @@ void outputs_sync(struct impl *impl)
 	struct output *o, *tmp;
 	uint32_t i;
 
-	/* Only the enumerated ones, the announced output lives as long as
-	 * the module and is embedded in it, freeing it would be freeing a
-	 * member of struct impl. */
+	/* Only the enumerated ones: an output whose card device has gone is
+	 * a shell with a thread and a handle and nothing to write to. The
+	 * announced output is not special here either -- every output is
+	 * heap allocated now, and impl->out is only a pointer to one of
+	 * them, so it is cleared by output_free() rather than kept alive. */
 	spa_list_for_each_safe(o, tmp, &impl->outputs, link) {
 		if (o->enumerated && o->card_dev == NULL)
 			output_free(o);
@@ -1177,8 +1257,9 @@ static void on_global_added(void *data, struct pw_global *global)
 	/* Not our own mixer. It has no amplifier and no codec, so a curve on
 	 * it would be a curve belonging to no hardware -- and it is the one
 	 * sink that is never the default, so nothing would ever read it. */
-	if (spa_streq(pw_properties_get(p, PW_KEY_NODE_NAME) ?: "",
-			impl->out->sink.mixer_name))
+	if (impl->out == NULL ||
+	    spa_streq(pw_properties_get(p, PW_KEY_NODE_NAME) ?: "",
+		      impl->out->sink.mixer_name))
 		return;
 
 	apply_tuning(impl->out, tuning_for(impl->out));
@@ -1453,7 +1534,6 @@ static void duck_publish(struct output *out)
 		 * in the word above, the graph is held up so the mixer is
 		 * certainly running to notice it, and the mixer comes back
 		 * with an absolute deadline. */
-		maemo_vol_state_set_hold(&out->vstate, true);
 		mixer_hold_property(out, true);
 	}
 }
@@ -1546,8 +1626,6 @@ static void stream_apply(struct stream *st)
 
 /* The mixer named a mix port by peer id. Keep our own reference to it; the
  * mixer holds its own and drops it when the port goes. */
-static void stream_add(struct impl *impl, struct pw_impl_node *node);
-
 /* The mixer named a mix port by peer id. Keep our own reference to it; the
  * mixer holds its own and drops it when the port goes. */
 static void peer_add(struct output *out, uint32_t peer_id,
@@ -1654,9 +1732,6 @@ static const struct pw_impl_node_events stream_events = {
 	.destroy = stream_destroy,
 };
 
-static void stream_add(struct impl *impl, struct pw_impl_node *node);
-
-
 static void stream_add(struct impl *impl, struct pw_impl_node *node)
 {
 	struct stream *st = calloc(1, sizeof(*st));
@@ -1759,6 +1834,8 @@ static void port_published(void *user_data, uint32_t peer_id,
 static void on_module_destroy(void *data)
 {
 	struct impl *impl = data;
+	struct output *o, *on;
+	struct stream *st, *stn;
 
 	/* The sink node owns this list, not us: if we are torn down with the
 	 * hook still linked, the next emit on that node calls through freed
@@ -1785,41 +1862,29 @@ static void on_module_destroy(void *data)
 	/* The codec thread writes through the snd_ctl handle and posts back
 	 * to the main loop, so it has to be stopped before either is gone.
 	 * The poll is blocking, hence the wake before the join. */
-	if (impl->out->codec.thr) {
-		impl->out->codec.running = false;
-		spa_loop_invoke(impl->out->codec.loop, rt_wake_cb, 0, NULL, 0, false, impl);
-		spa_thread_utils_join(impl->out->codec.tu, impl->out->codec.thr, NULL);
-		impl->out->codec.thr = NULL;
-		/* Nothing may be asked of a thread that has gone, so this
-		 * output is re-armed against the main loop, and against its
-		 * own state: the callback takes the output it was armed for,
-		 * and handing it the module instead makes it write through a
-		 * struct it does not own, which is corruption that surfaces
-		 * somewhere unrelated a few events later. */
-		maemo_vol_state_arm(&impl->out->vstate,
-				pw_context_get_main_loop(impl->ctx)->loop,
-				codec_request, impl->out);
-	}
-	if (impl->out->codec.pwloop) {
-		if (impl->out->codec.timer_added) {
-			pw_loop_lock(impl->out->codec.pwloop);
-			spa_loop_remove_source(impl->out->codec.loop, &impl->out->codec.timer);
-			pw_loop_unlock(impl->out->codec.pwloop);
-			close(impl->out->codec.timer.fd);
-			impl->out->codec.timer_added = false;
-		}
-		pw_loop_destroy(impl->out->codec.pwloop);
-		impl->out->codec.pwloop = NULL;
-		impl->out->codec.loop = NULL;
+	/* Every output, not just the announced one: each carries a thread, a
+	 * loop, a timer, an ALSA handle and hooks of its own, and impl is
+	 * freed below while they could still be running.
+	 *
+	 * Stopped, not freed. The mixer node outlives this function -- the
+	 * core tears globals down in its own order, and a node destroyed from
+	 * here while it is the graph driver dies in remove_segment_owner --
+	 * and a mix handle holds a pointer into the output's state, so the
+	 * output cannot go before its node does. What must not survive is
+	 * anything that runs: the codec thread, its loop and timer, the ALSA
+	 * handle, and the arm that could call back into the module. */
+	spa_list_for_each_safe(o, on, &impl->outputs, link)
+		output_stop(o);
+
+	spa_list_for_each_safe(st, stn, &impl->streams, link) {
+		spa_hook_remove(&st->listener);
+		spa_list_remove(&st->link);
+		free(st);
 	}
 
 	free(impl->app_target);
 	free(impl->default_tuning);
 	free(impl->default_tuning_incall);
-	/* The map is the cache's, so freeing the cache releases every map
-	 * this module ever used. Do not free impl->out->map as well. */
-	if (impl->out->ladder_cache != NULL)
-		maemo_ladder_cache_free(impl->out->ladder_cache);
 	free(impl);
 }
 
@@ -1889,6 +1954,9 @@ static char *strip_quotes(char *s)
 	char *base = s;
 	size_t n;
 
+	if (s == NULL)
+		return NULL;
+
 	while (*s == ' ' || *s == '\t')
 		s++;
 	n = strlen(s);
@@ -1924,6 +1992,15 @@ int pipewire__module_init(struct pw_impl_module *module, const char *args)
 	spa_list_init(&impl->streams);
 
 	cfg = pw_properties_new(NULL, NULL);
+	if (cfg == NULL) {
+		/* Every setting below reads through it, and the getters
+		 * dereference the dict without checking, so there is no
+		 * degraded way to carry on: a module that cannot have its
+		 * settings has no business starting. */
+		pw_log_error("no memory for the module's own settings");
+		free(impl);
+		return -ENOMEM;
+	}
 	if (args != NULL && *args != '\0') {
 		char *dup = normalize_args(args);
 		char *tok, *p = dup;

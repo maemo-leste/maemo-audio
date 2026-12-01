@@ -138,15 +138,15 @@ bool dev_usable(struct output *out)
  * of us holding on to a corpse. */
 void on_dev_destroy(void *data)
 {
-	struct impl *impl = data;
+	struct output *o = data;
 
-	impl->out->route.dev = NULL;
-	spa_hook_remove(&impl->out->route.dev_hook);
-	spa_hook_remove(&impl->out->route.dev_info_hook);
+	o->route.dev = NULL;
+	spa_hook_remove(&o->route.dev_hook);
+	spa_hook_remove(&o->route.dev_info_hook);
 	/* Whatever the route said before is now about a device that is gone,
 	 * so the next announcement has to be answered even if it reads the
 	 * same as the last one. */
-	impl->out->route.last[0] = '\0';
+	o->route.last[0] = '\0';
 }
 /* Pull `key=<number>` out of the routing announcement, which is a flat
  * "sink=63 device=56 devidx=3 index=1".
@@ -178,7 +178,7 @@ struct route_vol {
 	bool found;
 	float amp;
 };
-int route_param_cb(void *data, int seq, uint32_t id, uint32_t index,
+static int route_param_cb(void *data, int seq, uint32_t id, uint32_t index,
 		uint32_t next, struct spa_pod *param)
 {
 	struct route_vol *r = data;
@@ -324,14 +324,15 @@ void mark_route_saveable(struct output *out)
  * volume that disagrees with it is news about somebody else's output. */
 void on_dev_info_changed(void *data, const struct pw_device_info *info)
 {
-	struct impl *impl = data;
+	struct output *o = data;
+	struct impl *impl = o->impl;
 
 	if (info == NULL || !(info->change_mask & PW_DEVICE_CHANGE_MASK_PARAMS))
 		return;
-	if (vol_loadb(&impl->out->boost.active) || impl->app_target != NULL)
+	if (vol_loadb(&o->boost.active) || impl->app_target != NULL)
 		return;
 
-	reread_target(impl->out);
+	reread_target(o);
 }
 /* Make the level a route carries into the slider's level.
  *
@@ -487,9 +488,12 @@ void reread_target(struct output *out)
 			duck = 1.0f;
 		maemo_vol_state_publish(&out->vstate, duck, true);
 	}
-	else {
+	else if (write_route_volume(out, hw_amp, true) == 0) {
+		/* Only on success: this value is what the no-change guard
+		 * believes the hardware holds, and recording a level that was
+		 * never written makes the next identical request look like a
+		 * restatement and drop it. */
 		vol_storef(&out->codec.written, hw_amp);
-		write_route_volume(out, hw_amp, true);
 	}
 
 	/* The rung we landed on, not the number the applet asked with: the
@@ -600,7 +604,8 @@ int on_route_property(void *data, uint32_t subject,
 
 	if (value == NULL) {
 		pw_log_info("route announced: (cleared)");
-		impl->out->route.last[0] = '\0';
+		if (impl->out != NULL)
+			impl->out->route.last[0] = '\0';
 		return 0;
 	}
 
@@ -610,9 +615,12 @@ int on_route_property(void *data, uint32_t subject,
 	 * answering it anyway means resolving the device, binding the
 	 * control and writing the level to the codec, which is a hardware
 	 * write and a device re-announce and a fresh pile of events. */
-	if (impl->out->route.last[0] != '\0' && strcmp(impl->out->route.last, value) == 0)
+	if (impl->out != NULL && impl->out->route.last[0] != '\0' &&
+	    strcmp(impl->out->route.last, value) == 0)
 		return 0;
-	snprintf(impl->out->route.last, sizeof(impl->out->route.last), "%s", value);
+	if (impl->out != NULL)
+		snprintf(impl->out->route.last, sizeof(impl->out->route.last), "%s",
+			 value);
 
 
 	long dev = -1, devidx = -1, index = -1;
@@ -691,7 +699,7 @@ int on_route_property(void *data, uint32_t subject,
 	 * to clear a reference we no longer hold. */
 	if (impl->out->route.dev != NULL)
 		pw_impl_device_add_listener(impl->out->route.dev, &impl->out->route.dev_hook,
-				&dev_events, impl);
+				&dev_events, impl->out);
 
 	/* The route is what decides which hardware carries this stream, so
 	 * it is also what decides which control the codec path has to
@@ -703,7 +711,7 @@ int on_route_property(void *data, uint32_t subject,
 	 * to the one we are now listening to. */
 	if (impl->out->route.dev != NULL)
 		pw_impl_device_add_listener(impl->out->route.dev, &impl->out->route.dev_info_hook,
-				&dev_info_events, impl);
+				&dev_info_events, impl->out);
 
 	pw_log_info("route announced: %s (device %s)", value,
 			impl->out->route.dev ? "resolved" : "NOT FOUND");
