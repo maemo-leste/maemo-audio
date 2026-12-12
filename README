@@ -1,5 +1,34 @@
-This package contains files relating to properly functioning audio on Maemo.
+This package is the audio side of Maemo Leste: it makes the device's volume
+controls, the applet and the sounds the system plays behave the way the Maemo
+platform expects, on top of PipeWire and WirePlumber.
 
-Currently, it contains an init script for pulseaudio, and it will also set up
-the UNIX user groups for this to work. A lot more (extra module configuration,
-rules/tables, more complicate pulse configs) will follow.
+What it does, in short:
+
+- One mixer per audio output, in front of the real sink. The applet's slider
+  moves that mixer's software volume, and the module maps the slider rung
+  through the device's own tuning ladder onto the ALSA control step and writes
+  it to the sink's announced volume element, timed against the graph.
+- A sound that carries no level of its own -- a notification, a click -- is
+  played absolutely: the codec is raised for the duration of the sound and
+  everything else is ducked by exactly what the raise added, so the sound lands
+  at the level its profile asks for and the music does not jump.
+- The volume element, the ladder and the margins are per output and per route,
+  declared as node properties by the device package, so a card with several
+  outputs keeps a sensible ceiling on each and a Bluetooth sink, which has no
+  local stage, is handled without one.
+- Sounds are recognised by media name or restore id, the profile decides their
+  level, and the applet is told what to show without the hardware raise being
+  mistaken for a user turning the volume up.
+
+Device specifics live in a separate package, `maemo-audio-<device>`, one per
+device and mutually exclusive: the image's metapackage picks it the same way it
+picks `leste-config-<device>`. `maemo-audio-droid4` carries the cpcap codec
+ladders as wired on the Motorola Droid 4.
+
+It needs the maemo builds of PipeWire and WirePlumber from leste backports: the
+gate that keeps a volume store from writing over a level a window is playing,
+the mixing and timing support it uses, and the WirePlumber version its routing
+script is written for are all there.
+
+`DESIGN.md` describes the model and the invariants; `docs/` carries the timing
+notes and the open items.
