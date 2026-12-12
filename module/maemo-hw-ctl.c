@@ -308,6 +308,13 @@ int rt_ctl_rebind(struct output *out, const char *card, const char *elem)
 
 	rt_ctl_close(out);
 
+	/* What the hardware holds stops being a known fact when the handle
+	 * closes: the new route comes in at whatever its own store restored, so
+	 * the remembered level is a fact about a different register. Unknown,
+	 * the no-change guard below reads the control before it lets a raise be
+	 * dropped as a restatement. */
+	vol_storef(&out->codec.written, -1.0f);
+
 	if (want) {
 		res = rt_ctl_open(out, card, elem);
 		if (res < 0)
@@ -556,6 +563,13 @@ void bind_abs_ceiling(struct output *out, bool sub)
 {
 	bool changed = sub != vol_loadb(&out->boost.sub);
 	float raise_amp = -1.0f;
+
+	/* The gate follows the control, not the window alone: the window may
+	 * have opened before this bind, and on an output that had no control
+	 * then the gate stayed down. With a control now, it belongs up for the
+	 * rest of the window; without one, it belongs down so the route stays
+	 * the channel. */
+	hw_gate(out, out->codec.ctl.ok && vol_loadb(&out->boost.active));
 
 	vol_storeb(&out->boost.sub, sub);
 	out->boost.duck = -1.0f;
@@ -1306,12 +1320,31 @@ int codec_request(void *user_data, uint64_t deadline_ns, bool raise)
 	 * the sample timeline when it shifts a change, and our timing comes
 	 * from the graph clock instead, so there is nothing to rewind. */
 
-	/* 1: no change, nothing in flight. */
+	/* 1: no change, nothing in flight. The record is not allowed to suppress
+	 * a write on its own: a route switch tears the mixer's cycle down at the
+	 * moment an edge is due, the profile puts its own level back, and the
+	 * record still names the old control's ceiling. So the control is read
+	 * and the write is dropped only when the hardware agrees. Where it
+	 * cannot be read -- no control, or a read failure -- the record stands. */
 	written = vol_loadf(&out->codec.written);
 	if (out->codec.hwq_len == 0 && written >= 0.0f &&
 	    fabsf(desired - written) < 1e-6f) {
-		hold_update_async(out, true);
-		return 0;
+		long held = -1;
+		float holds = written;
+
+		if (rt_ctl_read(out, &held))
+			holds = sub_step >= 0 ? (float) held : rt_step_to_amp(out, held);
+
+		if (holds >= 0.0f && fabsf(desired - holds) < 1e-6f) {
+			pw_log_debug("rt step: '%s' %.4f already held; nothing in flight",
+					out->mixer_name, (double) desired);
+			hold_update_async(out, true);
+			return 0;
+		}
+
+		pw_log_info("rt step: '%s' believed %.4f, the control holds %.4f; writing anyway",
+				out->mixer_name, (double) written, (double) holds);
+		vol_storef(&out->codec.written, holds);
 	}
 
 	/* 2: walk back from the newest entry to the first one this change may

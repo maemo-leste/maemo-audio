@@ -465,7 +465,18 @@ int mixer_node_process(void *object)
 		if (this->sink_channels > 0 && rate > 0) {
 			bool abs_now = maemo_vol_state_abs_active(this->vstate_last);
 			bool abs_data = maemo_vol_state_take_abs_data(this->vstate);
+			bool reassert = maemo_vol_state_take_reassert(this->vstate);
 			bool ready;
+
+			/* A reassert is a restatement of the absolute level, so it
+			 * is only worth honouring while the window is actually up:
+			 * with neither the word nor the samples saying absolute,
+			 * the codec belongs at the user's level and a raise here
+			 * would strand it at the ceiling. This is also what makes
+			 * it safe to leave a pending reassert through a window
+			 * blink instead of draining it. */
+			if (reassert && !abs_now && !abs_data)
+				reassert = false;
 
 			/* The samples are the trigger, not the word. The word is
 			 * published from the control loop when the stream goes
@@ -483,8 +494,13 @@ int mixer_node_process(void *object)
 			 * oversight, and the release is guaranteed because the
 			 * word says so when the stream stops, whether that is
 			 * an info change or the stream being destroyed. */
-			ready = abs_data ? !this->abs_armed :
-				(!abs_now && abs_now != this->abs_armed);
+			/* A reassert is a raise in this cycle, whatever the latch
+			 * says: the control moved, and the level it has to carry is
+			 * the ceiling again. It is a one-shot set by the module after
+			 * the replacement control was bound, so the request still
+			 * carries a deadline computed from this cycle. */
+			ready = reassert || (abs_data ? !this->abs_armed :
+				(!abs_now && abs_now != this->abs_armed));
 
 
 			if (ready) {
@@ -566,16 +582,22 @@ int mixer_node_process(void *object)
 				 * lowered correctly, the fourth armed two releases and
 				 * the queue refused them as restating a codec already
 				 * at the bottom, and that click was inaudible. */
-				this->abs_armed = abs_data;
+				/* The latch follows the samples, except on a
+				 * reassert where the stream is already active and
+				 * the codec must stay up even if this particular
+				 * cycle carries no new absolute chunk. */
+				this->abs_armed = reassert ? (abs_data || abs_now) : abs_data;
 				/* The direction comes from the samples too, not
 				 * only the trigger. Taking it from the word alone
 				 * meant a cycle with absolute samples and the word
 				 * already cleared armed a *release*, which is what
 				 * the phone showed as an inaudible click: two
 				 * releases and no raise, the codec left at the
-				 * bottom while the click played through it. */
+				 * bottom while the click played through it. A
+				 * reassert is always a raise. */
 				maemo_vol_request_codec_at(this->vstate,
-						abs_data || abs_now, off, rate, base);			}
+						reassert || abs_data || abs_now, off, rate, base);
+			}
 		}
 	}
 

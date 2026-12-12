@@ -1130,6 +1130,11 @@ static void ensure_mixer_node(struct output *o)
 
 	maemo_route_handoff_state(o);
 
+	/* A mixer rebuilt under an active window has to re-state the level on
+	 * the current control; the mixer takes the flag in its next cycle. */
+	if (vol_loadb(&o->boost.active))
+		maemo_vol_state_reassert(&o->vstate);
+
 	/* The state this output publishes has to reach the mixer that is mixing
 	 * it, and the way back from that mixer to this output's codec has to be
 	 * armed against the main loop until the thread exists. Per state and
@@ -1385,10 +1390,11 @@ static void on_global_added(void *data, struct pw_global *global)
 	publish_target_on(impl, node);
 }
 
-/* The card's own sink went away, so the mixer in front of it has nothing to
- * write to, nothing to duck and no level to remember, and it goes with it.
- * The output stays, it is the card, and a card that comes back gets its
- * mixer again when its sink reappears. */
+/* The card's own sink went away and the card is going with it, so the mixer
+ * in front of it has nothing left to write to, nothing to duck and no level
+ * to remember. A sink recreated for a port or profile change on a card that
+ * still exists keeps the mixer, because the streams, the absolute window and
+ * the duck all live on it and must survive the relay moving underneath. */
 static void retire_mixer(struct output *o)
 {
 	struct pw_impl_node *node = o->sink.mixer;
@@ -1483,6 +1489,12 @@ static void on_global_removed(void *data, struct pw_global *global)
 			continue;
 
 		pw_log_info("sink '%s' for %s went away", name, o->mixer_name);
+		/* A sink removed for a port or profile change leaves the card
+		 * behind; the mixer stays and the policy will move the relay to
+		 * the replacement sink. Only a card that is going away retires
+		 * the mixer. */
+		if (o->card_dev != NULL)
+			return;
 		retire_mixer(o);
 		return;
 	}
@@ -1559,7 +1571,7 @@ static const struct pw_context_events context_events = {
  * device mattered was a Props write to every audio device on every edge,
  * measured at over a thousand transitions in twelve seconds of clicking.
  */
-static void hw_gate(struct output *out, bool on)
+void hw_gate(struct output *out, bool on)
 {
 	struct impl *impl = out->impl;
 	uint8_t buf[128];
@@ -1634,7 +1646,14 @@ static void duck_publish(struct output *out)
 	/* Opening: start fresh on slider moves. Only here -- see codec_request
 	 * for why a readback taken on a later overlapping stream is poison. */
 	if (active && !was_active) {
-		hw_gate(out, true);
+		/* The gate says "this output's codec is the module's to write",
+		 * so it only goes up where we can aim at an element: with a
+		 * control and a sink that advertises a synchronisable stage.
+		 * An output without an element is treated like a Bluetooth one
+		 * -- the route is its channel, unaimed writes included, and it
+		 * must not be gated. Nothing in a window touches mute. */
+		if (out->codec.ctl.ok && vol_loadb(&out->sink.sync))
+			hw_gate(out, true);
 		/* Nothing is remembered, so the release restores the amplitude
 		 * the ladder is holding, which is the only thing that may
 		 * legitimately move the codec while no absolute stream plays. A
@@ -1662,6 +1681,15 @@ static void duck_publish(struct output *out)
 		vol_storeb(&out->boost.slider_during, false);
 		if (!vol_loadb(&out->boost.sub))
 			out->boost.restore_step = -1;
+		/* A reassert that was set while the window was open is left
+		 * pending, not drained. It was set for a device change, and a
+		 * device change blinks the window shut for a moment as the sink
+		 * is rebuilt; draining here throws the re-statement away
+		 * precisely when it was meant for. Left pending it is honoured
+		 * on the first cycle after the window is back, and the mixer
+		 * only honours it while the word still says absolute is live,
+		 * so a leftover one cannot raise the codec into a closed
+		 * window. */
 	}
 
 	/* The invariant is `duck x MAX == slider level`, and MAX is the top
@@ -2019,6 +2047,11 @@ static void port_published(void *user_data, uint32_t peer_id,
 	/* Ownership can turn "nothing absolute on this output" into "something
 	 * absolute on this output" without any other event arriving. */
 	duck_publish(out);
+
+	/* A stream that comes back after a route switch gets the absolute level
+	 * re-stated on the new control, from the mixer's next cycle. */
+	if (vol_loadb(&out->boost.active))
+		maemo_vol_state_reassert(&out->vstate);
 }
 
 /* ---- module lifetime ---- */

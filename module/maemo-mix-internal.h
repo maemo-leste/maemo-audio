@@ -689,6 +689,7 @@ int write_route_volume(struct output *out, float amp, bool save);
 void apply_tuning(struct output *out, const char *csv);
 bool dev_usable(struct output *out);
 void hold_update(struct output *out);
+void hw_gate(struct output *out, bool on);
 void hold_update_async(struct output *out, bool clear_owed);
 struct output *output_lookup(struct impl *impl, uint32_t id);
 

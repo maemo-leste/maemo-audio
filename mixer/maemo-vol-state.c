@@ -49,6 +49,7 @@ void maemo_vol_state_init(struct maemo_vol_state *s)
 	atomic_init(&s->arm.data, NULL);
 	atomic_init(&s->timing, 0);
 	atomic_init(&s->abs_data, 0u);
+	atomic_init(&s->reassert, 0u);
 	for (unsigned i = 0; i < MAEMO_ABS_PEERS; i++)
 		atomic_init(&s->abs_peers[i], 0u);
 }
@@ -75,6 +76,16 @@ void maemo_vol_state_abs_data(struct maemo_vol_state *s)
 bool maemo_vol_state_take_abs_data(struct maemo_vol_state *s)
 {
 	return atomic_exchange_explicit(&s->abs_data, 0u, memory_order_relaxed) != 0;
+}
+
+void maemo_vol_state_reassert(struct maemo_vol_state *s)
+{
+	atomic_store_explicit(&s->reassert, 1u, memory_order_release);
+}
+
+bool maemo_vol_state_take_reassert(struct maemo_vol_state *s)
+{
+	return atomic_exchange_explicit(&s->reassert, 0u, memory_order_acquire) != 0;
 }
 
 void maemo_vol_state_abs_peer_add(struct maemo_vol_state *s, uint32_t peer_id)

@@ -329,7 +329,15 @@ void on_dev_info_changed(void *data, const struct pw_device_info *info)
 
 	if (info == NULL || !(info->change_mask & PW_DEVICE_CHANGE_MASK_PARAMS))
 		return;
-	if (vol_loadb(&o->boost.active) || impl->app_target != NULL)
+	if (vol_loadb(&o->boost.active)) {
+		/* The control may have moved, or the route store may have put its
+		 * own level on it after the announcement. Either way the absolute
+		 * level has to be re-stated, from the mixer's next cycle so the
+		 * timing still comes from the graph. */
+		maemo_vol_state_reassert(&o->vstate);
+		return;
+	}
+	if (impl->app_target != NULL)
 		return;
 
 	reread_target(o);
@@ -831,6 +839,13 @@ int on_route_property(void *data, uint32_t subject,
 	 * first moment the codec is reachable at all, so on a cold start it
 	 * is what puts the hardware where the slider already is. */
 	reread_target(impl->out);
+
+	/* Re-state the absolute level on the control that just became current.
+	 * The mixer owns the arming and takes this in its next cycle; a paused
+	 * and resumed stream may also produce the edge on its own, but a route
+	 * that does not pause it needs this one. */
+	if (vol_loadb(&impl->out->boost.active))
+		maemo_vol_state_reassert(&impl->out->vstate);
 	o->route.announced_set = true;
 	/* The announced card is known now, which is what tells the
 	 * enumeration which card is not this one. */

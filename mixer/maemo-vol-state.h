@@ -138,6 +138,16 @@ struct maemo_vol_state {
 	 * it, and a raise armed one cycle after the first chunk of a ten
 	 * millisecond sound is a raise that arrives after the sound. */
 	_Atomic uint32_t abs_data __attribute__((aligned(4)));
+
+	/* Re-arm the current absolute level once, in the next mixer cycle.
+	 *
+	 * A route or control change is not a stream edge: the absolute stream is
+	 * already playing and the codec has to be put at the ceiling again on
+	 * the control that just became current. The module sets this after a
+	 * successful rebind; the mixer takes it in its own cycle, so the timing
+	 * still comes from the graph position and not from whichever loop the
+	 * route announcement happened to run on. */
+	_Atomic uint32_t reassert __attribute__((aligned(4)));
 };
 
 MAEMO_EXPORT void maemo_vol_state_init(struct maemo_vol_state *s);
@@ -150,6 +160,11 @@ MAEMO_EXPORT void maemo_vol_state_publish(struct maemo_vol_state *s, float duck,
  * next cycle starts clean even if the sink skipped a cycle. */
 MAEMO_EXPORT void maemo_vol_state_abs_data(struct maemo_vol_state *s);
 MAEMO_EXPORT bool maemo_vol_state_take_abs_data(struct maemo_vol_state *s);
+
+/* Ask the mixer to arm the current absolute level again in its next cycle,
+ * after a control has moved under a running stream. One shot. */
+MAEMO_EXPORT void maemo_vol_state_reassert(struct maemo_vol_state *s);
+MAEMO_EXPORT bool maemo_vol_state_take_reassert(struct maemo_vol_state *s);
 
 /* The per peer absolute table. The module owns the contents; the mixer reads
  * it in the data loop. Ids are stored offset by one so zero stays empty. */
