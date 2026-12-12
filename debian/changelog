@@ -1,3 +1,28 @@
+maemo-audio (2.0.1) unstable; urgency=medium
+
+  * One output per audio card, each with its own mixer, state, queue, codec
+    thread and deadline, so a notification on one output cannot move another
+  * The direction an edge takes comes from the absolute sample in the cycle,
+    not from the word alone: a cycle carrying one is a raise even when the word
+    has already cleared
+  * The hardware queue belongs to one loop at a time, chosen by which channel
+    is usable for the entry; a handover runs under the codec lock, arms the
+    held entry and disarms the timer the queue is leaving
+  * The codec thread no longer waits on the control loop, the fields it reads
+    cross the two as atomics, and the arm triple is a seqlock
+  * A route rebuilt under a playing absolute stream re-states the level on the
+    control that came with it, from the mixer's own cycle, and the re-statement
+    survives the moment the window blinks shut for the sink being rebuilt
+  * Outputs are stopped before they go and freed with the module, hooks name
+    what they belong to, and the node identity is read from the global
+  * Depend on pipewire 1.6.9-2~bpo13+1-leste1, whose gate keeps a route store
+    from writing over the level an absolute window is playing, and on
+    wireplumber 0.5.12: the routing script and the conf files the package
+    ships are written for it and the base archive has 0.5.8
+  * Depend on libspa-0.2-modules, which is the package the gate lives in
+
+ -- Ivaylo Dimitrov <ivo.g.dimitrov.75@gmail.com>  Sat, 12 Dec 2026 21:18:06 +0200
+
 maemo-audio (2.0.0) unstable; urgency=medium
 
   * The slider moves the hardware: a mixer with a volume of its own, and the
