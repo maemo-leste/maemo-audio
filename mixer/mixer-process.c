@@ -112,23 +112,12 @@ static inline float node_gain(const struct impl *this, uint32_t chan)
  * stream, which is five applications of the same number.
  *
  * The absolute stream itself is never ducked: it sits at unity so it reaches
- * the converter at its calibrated level while the codec is at MAX. */
+ * the converter at its calibrated level while the codec is at MAX. The rules
+ * themselves are in maemo_input_gain(), where they can be tested. */
 static inline float input_gain(const struct impl *this, struct port *inport,
 		uint32_t chan, uint64_t pub)
 {
-	float g;
-
-	if (chan != SPA_ID_INVALID)
-		g = 1.0f;			/* sink role: unity, passthrough */
-	else if (!maemo_vol_state_abs_active(pub))
-		g = 1.0f;			/* nothing absolute: the codec carries it */
-	else if (inport->vol == NULL ||
-		 !maemo_port_data_test(inport->vol, MAEMO_PORT_STREAM))
-		g = 1.0f;			/* not a stream input: never ducked */
-	else if (maemo_port_data_test(inport->vol, MAEMO_PORT_ABSOLUTE))
-		g = 1.0f;
-	else
-		g = maemo_vol_state_duck(pub);
+	float g = maemo_input_gain(chan, inport->vol, pub);
 
 	/* Reported when it changes rather than once per port: the defect this
 	 * is chasing is a stream that is not ducked while the codec is up,

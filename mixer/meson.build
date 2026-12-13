@@ -108,6 +108,14 @@ test('ladder-cache', executable('test-ladder-cache',
 # The arm triple is written by the main loop and read by a mix thread that may
 # not wait, so the reader either proves the read stable or refuses it. This is
 # the only place that claim is checked rather than asserted in a comment.
+# The duck is opt-in, so a port found after it was named has to start being
+# ducked on the word it is found in: this is the transition a re-linked stream
+# goes through, and the one that failed as music that jumped with every click.
+test('port-gain', executable('test-port-gain',
+  ['tests/test-port-gain.c', 'maemo-vol-state.c'],
+  dependencies: [spa_dep, math_dep],
+  include_directories: [mixer_inc, include_directories('tests')]))
+
 test('arm-seqlock', executable('test-arm-seqlock',
   ['tests/test-arm-seqlock.c', 'maemo-vol-state.c'],
   dependencies: [spa_dep, math_dep, dependency('threads')],

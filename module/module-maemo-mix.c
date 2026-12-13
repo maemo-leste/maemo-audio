@@ -169,6 +169,9 @@ struct stream {
 };
 
 static void stream_apply(struct stream *st);
+static bool resolve_peer(struct output *out, uint32_t pid,
+		struct maemo_port_data *data);
+static void retry_peers(struct output *out);
 static void stream_add(struct impl *impl, struct pw_impl_node *node);
 static void port_published(void *user_data, uint32_t peer_id,
 		struct maemo_port_data *data);
@@ -1603,6 +1606,7 @@ static void duck_publish(struct output *out)
 	bool was_active = out->boost.active;
 	struct stream *st;
 
+	retry_peers(out);
 	{
 		unsigned n = 0, any = 0;
 		spa_list_for_each(st, &impl->streams, link) {
@@ -1785,6 +1789,71 @@ static struct stream *stream_for_peer(struct impl *impl, uint32_t peer_id)
 	return NULL;
 }
 
+/* State a port's kind on it, and the peer claim with it. A port is marked
+ * once the graph can say whose it is, which is not necessarily when it is
+ * named -- see retry_peers(). */
+static void mark_peer(struct output *out, uint32_t pid,
+		struct maemo_port_data *data, struct stream *st)
+{
+	if (st->absolute)
+		maemo_vol_state_abs_peer_add(&out->vstate, pid);
+	else
+		maemo_vol_state_abs_peer_remove(&out->vstate, pid);
+
+	maemo_port_data_set(data, MAEMO_PORT_STREAM, true);
+	maemo_port_data_set(data, MAEMO_PORT_ABSOLUTE, st->absolute);
+	pw_log_debug("join: peer %u of '%s' marked%s", pid,
+			pw_properties_get(pw_impl_node_get_properties(st->node),
+					  PW_KEY_NODE_NAME) ?: "?",
+			st->absolute ? " ABSOLUTE" : " duckable");
+}
+
+/* Whose port is this? Claim the stream to this output and state it on the
+ * port. One answer for every place that asks: the mixer naming a port, and
+ * the retry below. */
+static bool resolve_peer(struct output *out, uint32_t pid,
+		struct maemo_port_data *data)
+{
+	struct stream *st = stream_for_peer(out->impl, pid);
+
+	if (st == NULL)
+		return false;
+
+	if (st->out != out) {
+		st->out = out;
+		pw_log_info("stream '%s' is linked to %s",
+				pw_properties_get(pw_impl_node_get_properties(st->node),
+						  PW_KEY_NODE_NAME) ?: "?",
+				out->mixer_name);
+	}
+	mark_peer(out, pid, data, st);
+	return true;
+}
+
+/* Ask again, for every port of this output the graph could not place when it
+ * was named.
+ *
+ * The mixer names a peer as soon as the port is made, and a moved stream's
+ * port is named again on the mixer it moved to. That can come before the
+ * port is attached to its node, in which case the lookup answers nothing and
+ * the port is left unmarked -- and an unmarked port carries unity, which is
+ * a stream that is not ducked: the music jumps with every click while the
+ * window itself is in order, and only a new stream (a fresh port) heals it.
+ * Asking here rather than only on the events that name ports means the
+ * answer arrives on the next event of any kind, before the next click.
+ */
+static void retry_peers(struct output *out)
+{
+	unsigned int j;
+
+	for (j = 0; j < out->n_peers; j++) {
+		struct maemo_port_data *data = out->peers[j].data;
+
+		if (!maemo_port_data_test(data, MAEMO_PORT_STREAM))
+			resolve_peer(out, out->peers[j].peer_id, data);
+	}
+}
+
 static void stream_apply(struct stream *st)
 {
 	struct output *out = st->out;
@@ -1811,25 +1880,9 @@ static void stream_apply(struct stream *st)
 	 * of the stream is covered because every port that linked here appears
 	 * here, and a stereo pair cannot end up with one channel absolute and
 	 * the other ducked. */
-	for (j = 0; j < out->n_peers; j++) {
-		uint32_t pid = out->peers[j].peer_id;
-
-		if (stream_for_peer(st->impl, pid) != st)
-			continue;
-
-		if (st->absolute)
-			maemo_vol_state_abs_peer_add(&out->vstate, pid);
-		else
-			maemo_vol_state_abs_peer_remove(&out->vstate, pid);
-
-		maemo_port_data_set(out->peers[j].data, MAEMO_PORT_STREAM, true);
-		maemo_port_data_set(out->peers[j].data,
-				MAEMO_PORT_ABSOLUTE, st->absolute);
-		pw_log_debug("join: peer %u of '%s' marked%s", pid,
-				pw_properties_get(pw_impl_node_get_properties(st->node),
-						  PW_KEY_NODE_NAME) ?: "?",
-				st->absolute ? " ABSOLUTE" : " duckable");
-	}
+	for (j = 0; j < out->n_peers; j++)
+		if (stream_for_peer(st->impl, out->peers[j].peer_id) == st)
+			mark_peer(out, out->peers[j].peer_id, out->peers[j].data, st);
 }
 
 /* The mixer named a mix port by peer id. Keep our own reference to it; the
@@ -2029,20 +2082,14 @@ static void port_published(void *user_data, uint32_t peer_id,
 	}
 
 	peer_add(out, peer_id, data);
-
-	if (st != NULL && st->out != out) {
-		st->out = out;
-		pw_log_info("stream '%s' is linked to %s",
-				pw_properties_get(pw_impl_node_get_properties(st->node),
-						  PW_KEY_NODE_NAME) ?: "?",
-				out->mixer_name);
+	if (!resolve_peer(out, peer_id, data)) {
+		struct pw_global *g = pw_context_find_global(impl->ctx, peer_id);
+		pw_log_debug("%s: port of peer %u does not resolve to a stream yet "
+				"(global %p, type %s, object %p)",
+				out->mixer_name, peer_id, (void *) g,
+				g ? pw_global_get_type(g) : "?",
+				g ? pw_global_get_object(g) : NULL);
 	}
-
-	/* Mark the ports of every stream this output now carries: the new port
-	 * belongs to one of them, and a stream that became absolute after it
-	 * linked is stated here rather than remembered from an earlier event. */
-	if (st != NULL)
-		stream_apply(st);
 
 	/* Ownership can turn "nothing absolute on this output" into "something
 	 * absolute on this output" without any other event arriving. */

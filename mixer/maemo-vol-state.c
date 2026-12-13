@@ -331,6 +331,29 @@ bool maemo_port_data_test(const struct maemo_port_data *d, uint32_t flag)
 	return (atomic_load_explicit(&d->flags, memory_order_acquire) & flag) != 0;
 }
 
+/* The gain a port gets while the window is open.
+ *
+ * A port the module has not named as a stream is unity -- it may be a handle
+ * on the sink side, or a peer the graph could not place yet -- so the duck is
+ * opt-in and an unfound mark is heard as a stream that is not ducked. That is
+ * what a re-linked port stays until it is found, which is why the module asks
+ * again (see retry_peers()). The absolute stream itself is unity too: the
+ * hardware carries it.
+ */
+float maemo_input_gain(uint32_t chan, const struct maemo_port_data *d,
+		uint64_t pub)
+{
+	if (chan != SPA_ID_INVALID)
+		return 1.0f;
+	if (!maemo_vol_state_abs_active(pub))
+		return 1.0f;
+	if (d == NULL || !maemo_port_data_test(d, MAEMO_PORT_STREAM))
+		return 1.0f;
+	if (maemo_port_data_test(d, MAEMO_PORT_ABSOLUTE))
+		return 1.0f;
+	return maemo_vol_state_duck(pub);
+}
+
 /* ---- hand-over ---- */
 
 void maemo_vol_state_attach(struct maemo_vol_state *state,
