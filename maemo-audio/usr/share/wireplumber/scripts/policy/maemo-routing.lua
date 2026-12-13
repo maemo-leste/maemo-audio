@@ -323,6 +323,66 @@ local function mixer_id_for_device (dev_id)
   return dev_id == nil and first or nil
 end
 
+-- The card built-in sounds belong on, whoever the user is heard on.
+--
+-- A click is a few tens of milliseconds: through a Bluetooth sink it is a
+-- hundred milliseconds late and over before it is heard. The device package
+-- marks the card's sinks (x-maemo.audio.builtin), whichever route is current,
+-- and the answer is that card's mixer. The mixer relays into its own card
+-- whether or not it is the default, so the stream is heard there.
+--
+-- Without a mark the first ALSA card is a guess -- the d4 enumerates HDMI
+-- first -- so the guess is said out loud, once per card and not once per
+-- refresh. Nothing found is today's behaviour: the default mixer.
+local guessed_builtin = nil
+-- The mark is a string in the configs, and a SPA-JSON boolean in a rule that
+-- writes one, so both spellings are the mark.
+local function is_marked (node)
+  local v = node.properties ["x-maemo.audio.builtin"]
+  return v == "1" or v == "true"
+end
+
+local function builtin_mixer_id ()
+  local nom = object_manager ("node")
+  if nom == nil then return nil end
+
+  for node in nom:iterate () do
+    if (node.properties ["media.class"] or "") == "Audio/Sink"
+        and is_marked (node) then
+      local id = mixer_id_for_device (node.properties ["device.id"])
+      log:debug (string.format ("routing: marked sink '%s' device %s -> mixer %s",
+          tostring (node.properties ["node.name"]),
+          tostring (node.properties ["device.id"]), tostring (id)))
+      if id ~= nil then return id end
+      local name = tostring (node.properties ["node.name"])
+      if name ~= guessed_builtin then
+        guessed_builtin = name
+        log:warning (string.format ("routing: built-in card '%s' has no " ..
+            "mixer; built-in streams stay on the default", name))
+      end
+    end
+  end
+
+  local dom = object_manager ("device")
+  if dom == nil then return nil end
+  for device in dom:iterate () do
+    if (device.properties ["device.api"] or "") == "alsa" then
+      local id = mixer_id_for_device (device ["bound-id"])
+      if id ~= nil then
+        local name = tostring (device.properties ["device.name"])
+        if name ~= guessed_builtin then
+          guessed_builtin = name
+          log:warning (string.format ("routing: no built-in card is marked " ..
+              "on this device; built-in streams use the first ALSA card " ..
+              "'%s' -- the device package should name the card", name))
+        end
+        return id
+      end
+    end
+  end
+  return nil
+end
+
 local function redirect_stream (md, node_id, want)
   local cur = nil
   pcall (function () cur = md:find (node_id, "target.node") end)
@@ -331,6 +391,33 @@ local function redirect_stream (md, node_id, want)
       md:set (node_id, "target.node", "Spa:Id", tostring (want))
     end)
   return true
+end
+
+-- Aim one stream, or say it is left where it is.
+--
+-- Called for every stream on a refresh and, for the stream that just
+-- appeared, directly from the hook before the rest of the refresh -- a
+-- click is a few milliseconds long and the refresh does relays and maps
+-- first, so by the end of it the stream can already be running and the
+-- running absolute stream below would be left where it was aimed by the
+-- default. The answer does not depend on the order: the aim happens before
+-- anything can link.
+local function aim_stream (node, want)
+  local want_for = want
+  local dev = device_id_of (node.properties ["target.device"])
+  if dev ~= nil then
+    -- what the client asked for wins
+    want_for = mixer_id_for_device (dev) or want
+  elseif is_marked (node) then
+    want_for = builtin_mixer_id () or want
+    log:debug (string.format ("routing: built-in stream '%s' -> mixer %s",
+        tostring (node.properties ["node.name"]), tostring (want_for)))
+  end
+  if (node.properties ["x-maemo.volume.absolute"] == "1")
+      and node.state == "running" then
+    return false
+  end
+  return redirect_stream (default_md, node["bound-id"], want_for)
 end
 
 local function redirect_all_streams (want)
@@ -348,16 +435,7 @@ local function redirect_all_streams (want)
     -- once, or it plays on the hardware sink and no absolute level is ever
     -- applied to it -- so it is aimed when nothing has been written for it
     -- and left alone after that.
-    local absolute = node.properties ["x-maemo.volume.absolute"] == "1"
     if (node.properties ["media.class"] or "") == "Stream/Output/Audio" then
-      -- A stream that named a device keeps it: the client asked for that
-      -- card, so the answer to "which mixer" is that card's mixer and not
-      -- the one the default happens to sit on.
-      local want_for = want
-      local dev = device_id_of (node.properties ["target.device"])
-      if dev ~= nil then
-        want_for = mixer_id_for_device (dev) or want
-      end
       -- An absolute stream that is actually playing is the one exception,
       -- and only because of what moving it mid-play costs: its codec was
       -- raised on the device it is on, and pulling it over leaves that raise
@@ -370,9 +448,7 @@ local function redirect_all_streams (want)
       -- object id, a different number space -- writing the redirect
       -- under it produces an entry nobody asks for, and the stream
       -- silently keeps its old target.
-      if absolute and node.state == "running" then
-        -- left where it is, on purpose
-      elseif redirect_stream (default_md, node["bound-id"], want_for) then
+      if aim_stream (node, want) then
         n = n + 1
       end
     end
@@ -809,7 +885,12 @@ hook_streams = SimpleEventHook {
     },
   },
   execute = function (event)
+    local node = event:get_subject ()
     set_source (event)
+    if node ~= nil and ensure_route_metadata () ~= nil then
+      ensure_default_metadata ()
+      aim_stream (node, default_mixer_node_id ())
+    end
     refresh ()
   end,
 }:register()
