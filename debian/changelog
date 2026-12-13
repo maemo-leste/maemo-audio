@@ -1,3 +1,15 @@
+maemo-audio (2.1.0) unstable; urgency=medium
+
+  * A stream port the graph could not place when it was named is asked about
+    again before the next click, so music re-linked to a card after a
+    Bluetooth disconnect is ducked under the click instead of jumping with it
+  * Clicks are played on the built-in card whichever sink is current: a
+    click over Bluetooth is a hundred milliseconds late and over before it
+    is heard. The device package names the card; without a package the first
+    ALSA card is used and the policy says so
+
+ -- Ivaylo Dimitrov <ivo.g.dimitrov.75@gmail.com>  Sun, 13 Dec 2026 18:30:36 +0200
+
 maemo-audio (2.0.1) unstable; urgency=medium
 
   * One output per audio card, each with its own mixer, state, queue, codec
