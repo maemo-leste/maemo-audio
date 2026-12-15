@@ -626,10 +626,6 @@ int on_route_property(void *data, uint32_t subject,
 	if (impl->out != NULL && impl->out->route.last[0] != '\0' &&
 	    strcmp(impl->out->route.last, value) == 0)
 		return 0;
-	if (impl->out != NULL)
-		snprintf(impl->out->route.last, sizeof(impl->out->route.last), "%s",
-			 value);
-
 
 	long dev = -1, devidx = -1, index = -1;
 
@@ -640,6 +636,16 @@ int on_route_property(void *data, uint32_t subject,
 	}
 	bool have_devidx = payload_get_long(value, "devidx", &devidx);
 
+	/* Reconcile before the lookup, not after. A Bluetooth connect makes
+	 * the announcement and the device at nearly the same time, and the
+	 * announcement can arrive first -- when it does, the output for that
+	 * device has not been created yet and the lookup below falls back to
+	 * the output that is current, the built-in card's. The Bluetooth
+	 * route is then stamped onto the card's output and the card stays
+	 * current: the slider keeps writing the codec after the music has
+	 * moved to the speaker. Creating the output first is what makes the
+	 * lookup answer the announced device. */
+	outputs_sync(impl);
 	struct output *o = output_for_device(impl, (uint32_t) dev);
 
 	/* The path as it was before this announcement, taken from the output
@@ -664,6 +670,9 @@ int on_route_property(void *data, uint32_t subject,
 	 * current output over is what makes every module-wide path, the
 	 * slider, the level publication, the duck, follow it. */
 	output_adopt(impl, o);
+	/* The answer is remembered on the output that is now current, so a
+	 * repeat of the same announcement is recognised whoever it moved to. */
+	snprintf(o->route.last, sizeof(o->route.last), "%s", value);
 	o->route.index = (uint32_t) index;
 	/* The index of the device inside the route parameter belongs to the
 	 * card that was announced, and it has to be stored after the adoption:
