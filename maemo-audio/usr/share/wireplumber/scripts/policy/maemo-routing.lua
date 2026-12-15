@@ -796,7 +796,13 @@ local function ensure_default_metadata ()
           log:info (string.format ("%s moved to %s",
               key, tostring (value)))
         end
-        announce ()
+        -- Refresh, not just announce: a stream that is not absolute has
+        -- to be aimed at the new default's mixer here and now. The sink
+        -- events cannot be relied on for it -- on a Bluetooth connect the
+        -- mixer can be created before the default flips, so the refresh
+        -- that came with the sink still saw the old default, and the
+        -- music stayed on the built-in card until something else moved it.
+        refresh ()
       end
     end
   end)
