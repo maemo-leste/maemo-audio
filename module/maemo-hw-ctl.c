@@ -842,8 +842,15 @@ void codec_thread_start(struct output *out)
 			 * out, which is what the audio loops get. */
 			int r = spa_thread_utils_acquire_rt(out->codec.tu,
 					out->codec.thr, -1);
+			/* RTKit answers asynchronously: -EINPROGRESS means the
+			 * request was taken and the priority lands a moment later,
+			 * which is what the thread reports as RR in the end. Calling
+			 * that a refusal sends whoever reads the log after an xrun
+			 * looking for a problem that is not there. */
 			if (r == 0)
 				pw_log_info("rt control: codec thread up, realtime granted");
+			else if (r == -EINPROGRESS)
+				pw_log_info("rt control: codec thread up, realtime requested from RTKit");
 			else
 				pw_log_warn("rt control: codec thread up, realtime refused: %s",
 						spa_strerror(r));
