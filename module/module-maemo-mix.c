@@ -1047,6 +1047,18 @@ static void output_free(struct output *o)
 			}
 		}
 		impl->out = own != NULL ? own : route;
+
+		/* The level the user asked for was asked for the output that
+		 * is going away. Carrying it over is the Bluetooth slider
+		 * value landing on the built-in card, which is why it is
+		 * dropped here and not only on the announcement that follows:
+		 * reconciling before the announcement has already promoted
+		 * this output, so the announcement sees no change of output
+		 * and would keep the carried target. With nothing carried,
+		 * the announcement adopts what the new card actually holds,
+		 * the same as any other output switch. */
+		free(impl->app_target);
+		impl->app_target = NULL;
 	}
 
 	/* The node goes before anything it can reach is taken away: a mix
