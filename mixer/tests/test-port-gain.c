@@ -43,50 +43,62 @@ int main(void)
 	word = maemo_vol_state_load(&state);
 	port = maemo_port_data_new(7);
 	check("closed window, marked port stays unity",
-			maemo_input_gain(SPA_ID_INVALID, port, word), 1.0f);
+			maemo_input_gain(SPA_ID_INVALID, port, word, false), 1.0f);
 
 	/* Named but not found: the module has the peer, not the stream. */
 	maemo_vol_state_publish(&state, 0.25f, true);
 	word = maemo_vol_state_load(&state);
 	check("open window, port named but unmarked is unity",
-			maemo_input_gain(SPA_ID_INVALID, port, word), 1.0f);
+			maemo_input_gain(SPA_ID_INVALID, port, word, false), 1.0f);
 
 	/* The graph answers later and the mark lands: from this word on the
 	 * port is ducked, without any other event and without re-opening. */
 	maemo_port_data_set(port, MAEMO_PORT_STREAM, true);
 	check("open window, found port is ducked",
-			maemo_input_gain(SPA_ID_INVALID, port, word), 0.25f);
+			maemo_input_gain(SPA_ID_INVALID, port, word, false), 0.25f);
 
 	/* The absolute stream is unity: the hardware carries it. */
 	maemo_port_data_set(port, MAEMO_PORT_ABSOLUTE, true);
 	check("open window, absolute port is unity",
-			maemo_input_gain(SPA_ID_INVALID, port, word), 1.0f);
+			maemo_input_gain(SPA_ID_INVALID, port, word, false), 1.0f);
 
 	/* It can stop being absolute again -- a cached stream plays both ways. */
 	maemo_port_data_set(port, MAEMO_PORT_ABSOLUTE, false);
 	check("open window, port duckable again",
-			maemo_input_gain(SPA_ID_INVALID, port, word), 0.25f);
+			maemo_input_gain(SPA_ID_INVALID, port, word, false), 0.25f);
 
 	/* The sink side runs at unity, which is what makes it a passthrough. */
 	check("open window, sink role is unity",
-			maemo_input_gain(3, port, word), 1.0f);
+			maemo_input_gain(3, port, word, false), 1.0f);
 
 	/* A port whose peer went away is unmarked, not ducked, until it is
 	 * found again -- the same transition in reverse. */
 	maemo_port_data_set(port, MAEMO_PORT_STREAM, false);
 	check("open window, unnamed port is unity again",
-			maemo_input_gain(SPA_ID_INVALID, port, word), 1.0f);
+			maemo_input_gain(SPA_ID_INVALID, port, word, false), 1.0f);
+
+	/* A cycle that carries absolute samples is ducked from the value in
+	 * the word even before the active bit has caught up: the mixer arms
+	 * its raise from those samples, and a cycle left at unity there is
+	 * the music heard at codec maximum until the word arrives. */
+	maemo_port_data_set(port, MAEMO_PORT_STREAM, true);
+	maemo_vol_state_publish(&state, 0.25f, false);
+	word = maemo_vol_state_load(&state);
+	check("inactive word, cycle carrying absolute samples is ducked",
+			maemo_input_gain(SPA_ID_INVALID, port, word, true), 0.25f);
+	check("inactive word, ordinary cycle stays unity",
+			maemo_input_gain(SPA_ID_INVALID, port, word, false), 1.0f);
 
 	/* No port at all is the same as unnamed. */
 	check("open window, no port is unity",
-			maemo_input_gain(SPA_ID_INVALID, NULL, word), 1.0f);
+			maemo_input_gain(SPA_ID_INVALID, NULL, word, false), 1.0f);
 
 	/* The silence rung ducks to nothing rather than to the bottom rung. */
 	maemo_port_data_set(port, MAEMO_PORT_STREAM, true);
 	maemo_vol_state_publish(&state, 0.0f, true);
 	word = maemo_vol_state_load(&state);
 	check("silence rung ducks to zero",
-			maemo_input_gain(SPA_ID_INVALID, port, word), 0.0f);
+			maemo_input_gain(SPA_ID_INVALID, port, word, false), 0.0f);
 
 	maemo_port_data_unref(port);
 

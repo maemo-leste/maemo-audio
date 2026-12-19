@@ -115,9 +115,9 @@ static inline float node_gain(const struct impl *this, uint32_t chan)
  * the converter at its calibrated level while the codec is at MAX. The rules
  * themselves are in maemo_input_gain(), where they can be tested. */
 static inline float input_gain(const struct impl *this, struct port *inport,
-		uint32_t chan, uint64_t pub)
+		uint32_t chan, uint64_t pub, bool cycle_abs)
 {
-	float g = maemo_input_gain(chan, inport->vol, pub);
+	float g = maemo_input_gain(chan, inport->vol, pub, cycle_abs);
 
 	/* Reported when it changes rather than once per port: the defect this
 	 * is chasing is a stream that is not ducked while the codec is up,
@@ -185,6 +185,7 @@ mixer_process_output(struct impl *this, struct port *outport,
 	uint32_t n_buffers = 0;
 	uint32_t maxsize = UINT32_MAX;
 	bool abs_contrib = false;
+	bool cycle_abs = false;
 
 	/* The length of the cycle is the graph's, not the shortest input's.
 	 * A chunk shorter than the quantum is the end of a sound, and the
@@ -208,6 +209,43 @@ mixer_process_output(struct impl *this, struct port *outport,
 	if (SPA_LIKELY(outio->buffer_id < outport->n_buffers)) {
 		mixer_queue_buffer(this, outport, &outport->buffers[outio->buffer_id]);
 		outio->buffer_id = SPA_ID_INVALID;
+	}
+
+	/* Does this cycle carry absolute samples? Asked before the ports
+	 * are mixed, not while they are, because a ducked port met earlier
+	 * in the list has to know already.
+	 *
+	 * This is the other half of the sample trigger below. The mixer arms
+	 * the raise from absolute samples in this cycle even when the word
+	 * still says nothing absolute -- the word is published from the
+	 * module's loop and can arrive a cycle late. If the music were left
+	 * at unity for that cycle it would be heard at codec maximum from
+	 * the moment the raise lands until the word caught up, which is the
+	 * bump this closes. The duck value itself is published continuously,
+	 * so it is there to use even before the active bit. */
+	if (chan == SPA_ID_INVALID) {
+		struct port *p;
+
+		spa_list_for_each(p, &this->mix_list, mix_link) {
+			struct spa_io_buffers *pio = p->io[cycle];
+			struct buffer *pb;
+			struct spa_data *pbd;
+
+			if (gain <= 0.0f ||
+			    pio->buffer_id >= p->n_buffers ||
+			    pio->status != SPA_STATUS_HAVE_DATA)
+				continue;
+			pb = &p->buffers[pio->buffer_id];
+			pbd = &pb->buffer->datas[0];
+			if (SPA_FLAG_IS_SET(pbd->chunk->flags, SPA_CHUNK_FLAG_EMPTY))
+				continue;
+			if (p->vol != NULL &&
+			    (maemo_port_data_test(p->vol, MAEMO_PORT_ABSOLUTE) ||
+			     (this->vstate != NULL &&
+			      maemo_vol_state_abs_peer_has(this->vstate,
+					p->vol->peer_id))))
+				cycle_abs = true;
+		}
 	}
 
 	spa_list_for_each(inport, &this->mix_list, mix_link) {
@@ -263,7 +301,8 @@ mixer_process_output(struct impl *this, struct port *outport,
 			datas[n_buffers] = SPA_PTROFF(bd->data, offs, void);
 			/* Per-channel mix, so one float is one frame. */
 			vols[n_buffers] = gain *
-				input_gain(this, inport, chan, this->vstate_last);
+				input_gain(this, inport, chan, this->vstate_last,
+						cycle_abs);
 			buffers[n_buffers++] = inb;
 		}
 

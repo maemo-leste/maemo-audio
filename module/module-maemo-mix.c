@@ -1716,18 +1716,21 @@ static void duck_publish(struct output *out)
 	vol_storeb(&out->boost.active, active);
 	apply_silence(out);
 	{
-		float duck = 1.0f;
-		if (active && vol_loadb(&out->boost.sub))
+		float duck;
+		if (vol_loadb(&out->boost.sub))
 			/* Resolved at bind from the two steps; -1 means the
 			 * stage could not be read, and guessing a ratio is
 			 * worse than not ducking at all. */
 			duck = out->boost.duck >= 0.0f ? out->boost.duck : 1.0f;
-		else if (active)
+		else
 			duck = maemo_vol_map_is_silence(out->map,
 					impl->slider_step) ?
 				0.0f : out->codec.amp / out->boost.max;
 		if (duck > 1.0f)
 			duck = 1.0f;
+		/* Published even while nothing absolute plays: the mixer arms a
+		 * raise from absolute samples in a cycle the word may not have
+		 * caught up with yet, and ducks that cycle from this value. */
 		maemo_vol_state_publish(&out->vstate, duck, active);
 		pw_log_info("absolute volume %s (duck %.4f = %.4f / %.4f)",
 				active ? "ON" : "off", (double) duck,

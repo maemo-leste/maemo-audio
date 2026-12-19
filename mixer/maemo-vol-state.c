@@ -341,11 +341,11 @@ bool maemo_port_data_test(const struct maemo_port_data *d, uint32_t flag)
  * hardware carries it.
  */
 float maemo_input_gain(uint32_t chan, const struct maemo_port_data *d,
-		uint64_t pub)
+		uint64_t pub, bool cycle_abs)
 {
 	if (chan != SPA_ID_INVALID)
 		return 1.0f;
-	if (!maemo_vol_state_abs_active(pub))
+	if (!cycle_abs && !maemo_vol_state_abs_active(pub))
 		return 1.0f;
 	if (d == NULL || !maemo_port_data_test(d, MAEMO_PORT_STREAM))
 		return 1.0f;

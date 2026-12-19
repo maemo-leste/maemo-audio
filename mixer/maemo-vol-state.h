@@ -220,7 +220,8 @@ MAEMO_EXPORT void maemo_port_data_unref(struct maemo_port_data *d);
 
 MAEMO_EXPORT void maemo_port_data_set(struct maemo_port_data *d, uint32_t flag, bool on);
 MAEMO_EXPORT bool maemo_port_data_test(const struct maemo_port_data *d, uint32_t flag);
-float maemo_input_gain(uint32_t chan, const struct maemo_port_data *d, uint64_t pub);
+float maemo_input_gain(uint32_t chan, const struct maemo_port_data *d,
+		uint64_t pub, bool cycle_abs);
 
 /* ---- hand-over ----
  *
