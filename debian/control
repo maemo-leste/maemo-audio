@@ -26,6 +26,7 @@ Architecture: all
 Depends:
  ${misc:Depends},
  maemo-audio
+Conflicts: maemo-audio-pinephone
 Description: Maemo Leste audio configuration - Motorola Droid 4
  Volume tuning ladders for the cpcap codec as wired on the Motorola
  Droid 4, published as wireplumber node properties for
@@ -43,3 +44,17 @@ Description: Maemo Leste audio configuration - Motorola Droid 4
  existing device package and the others to its own, so two ladders can
  never be active at once.
 
+Package: maemo-audio-pinephone
+Architecture: all
+Depends:
+ ${misc:Depends},
+ maemo-audio
+Conflicts: maemo-audio-droid4
+Description: Maemo Leste audio configuration - PinePhone
+ Volume tuning ladders for the Allwinner A64 codec as wired on the
+ PinePhone, published as wireplumber node properties for
+ maemo-statusmenu-volume, the built-in card marker that keeps clicks on
+ the internal card, and a lowered priority for the unconnected HDMI card.
+ .
+ One maemo-audio-<device> package per device and mutually exclusive, as
+ described under maemo-audio-droid4.
